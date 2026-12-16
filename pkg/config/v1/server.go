@@ -308,7 +308,7 @@ type ServerTransportConfig struct {
 
 	// MaxPoolCount specifies the maximum pool size for each proxy. By default,
 
-	// this value is 5.
+	// this value is 5. Negative values are invalid.
 
 	MaxPoolCount int64 `json:"maxPoolCount,omitempty"`
 

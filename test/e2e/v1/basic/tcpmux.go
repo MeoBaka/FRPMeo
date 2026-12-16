@@ -41,7 +41,7 @@ var _ = ginkgo.Describe("[Feature: TCPMUX httpconnect]", func() {
 	}
 
 	proxyURLWithAuth := func(username, password string, port int) string {
-		if username == "" {
+		if username == "" && password == "" {
 			return fmt.Sprintf("http://127.0.0.1:%d", port)
 		}
 
@@ -204,6 +204,58 @@ var _ = ginkgo.Describe("[Feature: TCPMUX httpconnect]", func() {
 			}).
 			ExpectResp([]byte("foo")).
 			Ensure()
+	})
+
+	ginkgo.It("Proxy auth with only a password or only a user", func() {
+		vhostPort := f.AllocPort()
+		serverConf := getDefaultServerConf(vhostPort)
+
+		passwordOnlyPort := f.AllocPort()
+		f.RunServer("", newServer(passwordOnlyPort, "password-only"))
+
+		userOnlyPort := f.AllocPort()
+		f.RunServer("", newServer(userOnlyPort, "user-only"))
+
+		clientConf := consts.DefaultClientConfig
+		clientConf += fmt.Sprintf(`
+			[[proxies]]
+			name = "password-only"
+			type = "tcpmux"
+			multiplexer = "httpconnect"
+			localPort = %d
+			customDomains = ["password-only.example.com"]
+			httpPassword = "test"
+
+			[[proxies]]
+			name = "user-only"
+			type = "tcpmux"
+			multiplexer = "httpconnect"
+			localPort = %d
+			customDomains = ["user-only.example.com"]
+			httpUser = "test"
+		`, passwordOnlyPort, userOnlyPort)
+
+		f.RunProcesses(serverConf, []string{clientConf})
+
+		for _, tc := range []struct {
+			explain, host, user, password, want string
+		}{
+			{explain: "password-only no auth", host: "password-only.example.com"},
+			{explain: "password-only incorrect password", host: "password-only.example.com", password: "invalid"},
+			{explain: "password-only correct password", host: "password-only.example.com", password: "test", want: "password-only"},
+			{explain: "user-only no auth", host: "user-only.example.com"},
+			{explain: "user-only correct username", host: "user-only.example.com", user: "test", want: "user-only"},
+		} {
+			expect := framework.NewRequestExpect(f).Explain(tc.explain).
+				RequestModify(func(r *request.Request) {
+					r.Addr(tc.host).Proxy(proxyURLWithAuth(tc.user, tc.password, vhostPort))
+				})
+			if tc.want == "" {
+				expect.ExpectError(true).Ensure()
+			} else {
+				expect.ExpectResp([]byte(tc.want)).Ensure()
+			}
+		}
 	})
 
 	ginkgo.It("TCPMux Passthrough", func() {

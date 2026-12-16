@@ -67,6 +67,16 @@ type ClientCfg struct {
 	sidCh chan string
 }
 
+// checkVisitorAllowed returns the rejection shared by the PreCheck and session
+// paths. An empty allowUsers list allows nobody; callers fill in the owner-only
+// default before ListenClient. "*" allows any user.
+func (cfg *ClientCfg) checkVisitorAllowed(visitorUser string) error {
+	if slices.Contains(cfg.allowUsers, visitorUser) || slices.Contains(cfg.allowUsers, "*") {
+		return nil
+	}
+	return fmt.Errorf("xtcp visitor user [%s] not allowed for [%s]", visitorUser, cfg.name)
+}
+
 type Session struct {
 	sid string
 
@@ -230,9 +240,9 @@ func (c *Controller) HandleVisitor(m *msg.NatHoleVisitor, transporter transport.
 
 		}
 
-		if !slices.Contains(cfg.allowUsers, visitorUser) && !slices.Contains(cfg.allowUsers, "*") {
+		if err := cfg.checkVisitorAllowed(visitorUser); err != nil {
 
-			_ = transporter.Send(c.GenNatHoleResponse(m.TransactionID, nil, fmt.Sprintf("xtcp visitor user [%s] not allowed for [%s]", visitorUser, m.ProxyName)))
+			_ = transporter.Send(c.GenNatHoleResponse(m.TransactionID, nil, err.Error()))
 
 			return
 
@@ -275,6 +285,12 @@ func (c *Controller) HandleVisitor(m *msg.NatHoleVisitor, transporter transport.
 
 		if !util.ConstantTimeEqString(m.SignKey, util.GetAuthKey(clientCfg.sk, m.Timestamp)) {
 			return fmt.Errorf("xtcp connection of [%s] auth failed", m.ProxyName)
+		}
+
+		// PreCheck is optional, so a visitor that skips it is checked here too.
+		// After the signature, so the allow list is not revealed without the key.
+		if err := clientCfg.checkVisitorAllowed(visitorUser); err != nil {
+			return err
 		}
 
 		c.sessions[sid] = session
