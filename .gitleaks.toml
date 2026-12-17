@@ -1,0 +1,8 @@
+[allowlist]
+  description = "Project-level false positives"
+  paths = [
+    # Example config files contain placeholder credentials intentionally
+    '''conf/frpc_full_example\.toml''',
+    # KEY_ALPHABET is a base58 character set for key generation, not a secret
+    '''web/frpc/src/components/proxy-form/ProxySecureSection\.vue''',
+  ]
