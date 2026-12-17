@@ -94,6 +94,7 @@ func newServer(bindAddr string, port int, user, password string, tlsConfig *v1.T
 	}
 
 	router := mux.NewRouter()
+	router.Use(NewSecurityHeaders(tlsConfig != nil))
 	hs := &http.Server{
 		Addr:         addr,
 		Handler:      router,

@@ -38,3 +38,29 @@ func NewRequestLogger(next http.Handler) http.Handler {
 		log.Infof("http response [%s]: code [%d]", r.URL.Path, rw.code)
 	})
 }
+
+// NewSecurityHeaders adds OWASP-recommended security headers to every response.
+// Pass tlsEnabled=true when the server is serving over TLS so that HSTS is included.
+func NewSecurityHeaders(tlsEnabled bool) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			h := w.Header()
+			h.Set("X-Content-Type-Options", "nosniff")
+			h.Set("X-Frame-Options", "DENY")
+			h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
+			h.Set("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
+			h.Set("Cross-Origin-Opener-Policy", "same-origin")
+			h.Set("Cross-Origin-Resource-Policy", "same-origin")
+			h.Set("X-Permitted-Cross-Domain-Policies", "none")
+			h.Set("Content-Security-Policy",
+				"default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; "+
+					"style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "+
+					"font-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'")
+			// HSTS only when TLS is active — sending it over plain HTTP is counterproductive
+			if tlsEnabled {
+				h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
