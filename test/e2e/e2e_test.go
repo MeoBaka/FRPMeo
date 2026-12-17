@@ -19,28 +19,21 @@ import (
 )
 
 // handleFlags sets up all flags and parses the command line.
-
 func handleFlags() {
 	framework.RegisterCommonFlags(flag.CommandLine)
-
 	flag.Parse()
 }
 
 func TestMain(m *testing.M) {
 	// Register test flags, then parse flags.
-
 	handleFlags()
 
 	if err := framework.ValidateTestContext(&framework.TestContext); err != nil {
-
 		fmt.Println(err)
-
 		os.Exit(1)
-
 	}
 
 	log.InitLogger("console", framework.TestContext.LogLevel, 0, true)
-
 	os.Exit(m.Run())
 }
 

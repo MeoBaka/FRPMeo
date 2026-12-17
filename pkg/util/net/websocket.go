@@ -29,8 +29,7 @@ func (l *onceCloseListener) Close() error {
 }
 
 type WebsocketListener struct {
-	ln net.Listener
-
+	ln       net.Listener
 	acceptCh chan net.Conn
 	done     chan struct{}
 
@@ -50,27 +49,19 @@ func NewWebsocketListener(ln net.Listener) *WebsocketListener {
 
 func newUnstartedWebsocketListener(ln net.Listener) *WebsocketListener {
 	wl := &WebsocketListener{
-		ln: &onceCloseListener{Listener: ln},
-
+		ln:       &onceCloseListener{Listener: ln},
 		acceptCh: make(chan net.Conn),
 		done:     make(chan struct{}),
 	}
 
 	muxer := http.NewServeMux()
-
 	muxer.Handle(FrpWebsocketPath, websocket.Handler(func(c *websocket.Conn) {
 		// The tunnel payload is a raw byte stream (yamux), not UTF-8 text.
-
 		// Send it as binary frames; otherwise RFC 6455-compliant intermediaries
-
 		// (e.g. API gateways/reverse proxies) UTF-8-validate the default text
-
 		// frames and close the connection on invalid bytes.
-
 		c.PayloadType = websocket.BinaryFrame
-
 		notifyCh := make(chan struct{})
-
 		conn := WrapCloseNotifyConn(c, func(_ error) {
 			close(notifyCh)
 		})
@@ -82,15 +73,12 @@ func newUnstartedWebsocketListener(ln net.Listener) *WebsocketListener {
 			// A ready handoff may win when Close races with it. Once delivered,
 			// the connection is owned by the caller of Accept.
 		}
-
 		<-notifyCh
 	}))
 
 	wl.server = &http.Server{
-		Addr: ln.Addr().String(),
-
-		Handler: muxer,
-
+		Addr:              ln.Addr().String(),
+		Handler:           muxer,
 		ReadHeaderTimeout: 60 * time.Second,
 	}
 

@@ -1,27 +1,15 @@
 // Copyright 2025 The frp Authors
-
 //
-
 // Licensed under the Apache License, Version 2.0 (the "License");
-
 // you may not use this file except in compliance with the License.
-
 // You may obtain a copy of the License at
-
 //
-
 //     http://www.apache.org/licenses/LICENSE-2.0
-
 //
-
 // Unless required by applicable law or agreed to in writing, software
-
 // distributed under the License is distributed on an "AS IS" BASIS,
-
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-
 // See the License for the specific language governing permissions and
-
 // limitations under the License.
 
 package http
@@ -44,26 +32,21 @@ import (
 )
 
 // Controller handles HTTP API requests for frpc.
-
 type Controller struct {
 	serverAddr string
-
-	manager configmgmt.ConfigManager
+	manager    configmgmt.ConfigManager
 }
 
 // ControllerParams contains parameters for creating an APIController.
-
 type ControllerParams struct {
 	ServerAddr string
-
-	Manager configmgmt.ConfigManager
+	Manager    configmgmt.ConfigManager
 }
 
 func NewController(params ControllerParams) *Controller {
 	return &Controller{
 		serverAddr: params.ServerAddr,
-
-		manager: params.Manager,
+		manager:    params.Manager,
 	}
 }
 
@@ -73,33 +56,21 @@ func (c *Controller) toHTTPError(err error) error {
 	}
 
 	code := http.StatusInternalServerError
-
 	switch {
-
 	case errors.Is(err, configmgmt.ErrInvalidArgument):
-
 		code = http.StatusBadRequest
-
 	case errors.Is(err, configmgmt.ErrNotFound), errors.Is(err, configmgmt.ErrStoreDisabled):
-
 		code = http.StatusNotFound
-
 	case errors.Is(err, configmgmt.ErrConflict):
-
 		code = http.StatusConflict
-
 	}
-
 	return httppkg.NewError(code, err.Error())
 }
 
 // Reload handles GET /api/reload
-
 func (c *Controller) Reload(ctx *httppkg.Context) (any, error) {
 	strictConfigMode := false
-
 	strictStr := ctx.Query("strictConfig")
-
 	if strictStr != "" {
 		strictConfigMode, _ = strconv.ParseBool(strictStr)
 	}
@@ -107,25 +78,19 @@ func (c *Controller) Reload(ctx *httppkg.Context) (any, error) {
 	if err := c.manager.ReloadFromFile(strictConfigMode); err != nil {
 		return nil, c.toHTTPError(err)
 	}
-
 	return nil, nil
 }
 
 // Stop handles POST /api/stop
-
 func (c *Controller) Stop(ctx *httppkg.Context) (any, error) {
 	go c.manager.GracefulClose(100 * time.Millisecond)
-
 	return nil, nil
 }
 
 // Status handles GET /api/status
-
 func (c *Controller) Status(ctx *httppkg.Context) (any, error) {
 	res := make(model.StatusResp)
-
 	ps := c.manager.GetProxyStatus()
-
 	if ps == nil {
 		return res, nil
 	}
@@ -135,33 +100,26 @@ func (c *Controller) Status(ctx *httppkg.Context) (any, error) {
 	}
 
 	for _, arrs := range res {
-
 		if len(arrs) <= 1 {
 			continue
 		}
-
 		slices.SortFunc(arrs, func(a, b model.ProxyStatusResp) int {
 			return cmp.Compare(a.Name, b.Name)
 		})
-
 	}
-
 	return res, nil
 }
 
 // GetConfig handles GET /api/config
-
 func (c *Controller) GetConfig(ctx *httppkg.Context) (any, error) {
 	content, err := c.manager.ReadConfigFile()
 	if err != nil {
 		return nil, c.toHTTPError(err)
 	}
-
 	return content, nil
 }
 
 // PutConfig handles PUT /api/config
-
 func (c *Controller) PutConfig(ctx *httppkg.Context) (any, error) {
 	body, err := ctx.Body()
 	if err != nil {
@@ -175,57 +133,43 @@ func (c *Controller) PutConfig(ctx *httppkg.Context) (any, error) {
 	if err := c.manager.WriteConfigFile(body); err != nil {
 		return nil, c.toHTTPError(err)
 	}
-
 	return nil, nil
 }
 
 func (c *Controller) buildProxyStatusResp(status *proxy.WorkingStatus) model.ProxyStatusResp {
 	psr := model.ProxyStatusResp{
-		Name: status.Name,
-
-		Type: status.Type,
-
+		Name:   status.Name,
+		Type:   status.Type,
 		Status: status.Phase,
-
-		Err: status.Err,
+		Err:    status.Err,
 	}
-
 	baseCfg := status.Cfg.GetBaseConfig()
-
 	if baseCfg.LocalPort != 0 {
 		psr.LocalAddr = net.JoinHostPort(baseCfg.LocalIP, strconv.Itoa(baseCfg.LocalPort))
 	}
-
 	psr.Plugin = baseCfg.Plugin.Type
 
 	if status.Err == "" {
-
 		psr.RemoteAddr = status.RemoteAddr
-
 		if slices.Contains([]string{"tcp", "udp"}, status.Type) {
 			psr.RemoteAddr = c.serverAddr + psr.RemoteAddr
 		}
-
 	}
 
 	if c.manager.IsStoreProxyEnabled(status.Name) {
 		psr.Source = model.SourceStore
 	}
-
 	return psr
 }
 
 // GetProxyConfig handles GET /api/proxy/{name}/config
-
 func (c *Controller) GetProxyConfig(ctx *httppkg.Context) (any, error) {
 	name := ctx.Param("name")
-
 	if name == "" {
 		return nil, httppkg.NewError(http.StatusBadRequest, "proxy name is required")
 	}
 
 	cfg, ok := c.manager.GetProxyConfig(name)
-
 	if !ok {
 		return nil, httppkg.NewError(http.StatusNotFound, fmt.Sprintf("proxy %q not found", name))
 	}
@@ -234,21 +178,17 @@ func (c *Controller) GetProxyConfig(ctx *httppkg.Context) (any, error) {
 	if err != nil {
 		return nil, httppkg.NewError(http.StatusInternalServerError, err.Error())
 	}
-
 	return payload, nil
 }
 
 // GetVisitorConfig handles GET /api/visitor/{name}/config
-
 func (c *Controller) GetVisitorConfig(ctx *httppkg.Context) (any, error) {
 	name := ctx.Param("name")
-
 	if name == "" {
 		return nil, httppkg.NewError(http.StatusBadRequest, "visitor name is required")
 	}
 
 	cfg, ok := c.manager.GetVisitorConfig(name)
-
 	if !ok {
 		return nil, httppkg.NewError(http.StatusNotFound, fmt.Sprintf("visitor %q not found", name))
 	}
@@ -257,7 +197,6 @@ func (c *Controller) GetVisitorConfig(ctx *httppkg.Context) (any, error) {
 	if err != nil {
 		return nil, httppkg.NewError(http.StatusInternalServerError, err.Error())
 	}
-
 	return payload, nil
 }
 
@@ -268,28 +207,21 @@ func (c *Controller) ListStoreProxies(ctx *httppkg.Context) (any, error) {
 	}
 
 	resp := model.ProxyListResp{Proxies: make([]model.ProxyDefinition, 0, len(proxies))}
-
 	for _, p := range proxies {
-
 		payload, err := model.ProxyDefinitionFromConfigurer(p)
 		if err != nil {
 			return nil, httppkg.NewError(http.StatusInternalServerError, err.Error())
 		}
-
 		resp.Proxies = append(resp.Proxies, payload)
-
 	}
-
 	slices.SortFunc(resp.Proxies, func(a, b model.ProxyDefinition) int {
 		return cmp.Compare(a.Name, b.Name)
 	})
-
 	return resp, nil
 }
 
 func (c *Controller) GetStoreProxy(ctx *httppkg.Context) (any, error) {
 	name := ctx.Param("name")
-
 	if name == "" {
 		return nil, httppkg.NewError(http.StatusBadRequest, "proxy name is required")
 	}
@@ -314,7 +246,6 @@ func (c *Controller) CreateStoreProxy(ctx *httppkg.Context) (any, error) {
 	}
 
 	var payload model.ProxyDefinition
-
 	if err := jsonx.Unmarshal(body, &payload); err != nil {
 		return nil, httppkg.NewError(http.StatusBadRequest, fmt.Sprintf("parse JSON error: %v", err))
 	}
@@ -322,12 +253,10 @@ func (c *Controller) CreateStoreProxy(ctx *httppkg.Context) (any, error) {
 	if err := payload.Validate("", false); err != nil {
 		return nil, httppkg.NewError(http.StatusBadRequest, err.Error())
 	}
-
 	cfg, err := payload.ToConfigurer()
 	if err != nil {
 		return nil, httppkg.NewError(http.StatusBadRequest, err.Error())
 	}
-
 	created, err := c.manager.CreateStoreProxy(cfg)
 	if err != nil {
 		return nil, c.toHTTPError(err)
@@ -337,13 +266,11 @@ func (c *Controller) CreateStoreProxy(ctx *httppkg.Context) (any, error) {
 	if err != nil {
 		return nil, httppkg.NewError(http.StatusInternalServerError, err.Error())
 	}
-
 	return resp, nil
 }
 
 func (c *Controller) UpdateStoreProxy(ctx *httppkg.Context) (any, error) {
 	name := ctx.Param("name")
-
 	if name == "" {
 		return nil, httppkg.NewError(http.StatusBadRequest, "proxy name is required")
 	}
@@ -354,7 +281,6 @@ func (c *Controller) UpdateStoreProxy(ctx *httppkg.Context) (any, error) {
 	}
 
 	var payload model.ProxyDefinition
-
 	if err := jsonx.Unmarshal(body, &payload); err != nil {
 		return nil, httppkg.NewError(http.StatusBadRequest, fmt.Sprintf("parse JSON error: %v", err))
 	}
@@ -362,12 +288,10 @@ func (c *Controller) UpdateStoreProxy(ctx *httppkg.Context) (any, error) {
 	if err := payload.Validate(name, true); err != nil {
 		return nil, httppkg.NewError(http.StatusBadRequest, err.Error())
 	}
-
 	cfg, err := payload.ToConfigurer()
 	if err != nil {
 		return nil, httppkg.NewError(http.StatusBadRequest, err.Error())
 	}
-
 	updated, err := c.manager.UpdateStoreProxy(name, cfg)
 	if err != nil {
 		return nil, c.toHTTPError(err)
@@ -377,13 +301,11 @@ func (c *Controller) UpdateStoreProxy(ctx *httppkg.Context) (any, error) {
 	if err != nil {
 		return nil, httppkg.NewError(http.StatusInternalServerError, err.Error())
 	}
-
 	return resp, nil
 }
 
 func (c *Controller) DeleteStoreProxy(ctx *httppkg.Context) (any, error) {
 	name := ctx.Param("name")
-
 	if name == "" {
 		return nil, httppkg.NewError(http.StatusBadRequest, "proxy name is required")
 	}
@@ -391,7 +313,6 @@ func (c *Controller) DeleteStoreProxy(ctx *httppkg.Context) (any, error) {
 	if err := c.manager.DeleteStoreProxy(name); err != nil {
 		return nil, c.toHTTPError(err)
 	}
-
 	return nil, nil
 }
 
@@ -402,28 +323,21 @@ func (c *Controller) ListStoreVisitors(ctx *httppkg.Context) (any, error) {
 	}
 
 	resp := model.VisitorListResp{Visitors: make([]model.VisitorDefinition, 0, len(visitors))}
-
 	for _, v := range visitors {
-
 		payload, err := model.VisitorDefinitionFromConfigurer(v)
 		if err != nil {
 			return nil, httppkg.NewError(http.StatusInternalServerError, err.Error())
 		}
-
 		resp.Visitors = append(resp.Visitors, payload)
-
 	}
-
 	slices.SortFunc(resp.Visitors, func(a, b model.VisitorDefinition) int {
 		return cmp.Compare(a.Name, b.Name)
 	})
-
 	return resp, nil
 }
 
 func (c *Controller) GetStoreVisitor(ctx *httppkg.Context) (any, error) {
 	name := ctx.Param("name")
-
 	if name == "" {
 		return nil, httppkg.NewError(http.StatusBadRequest, "visitor name is required")
 	}
@@ -448,7 +362,6 @@ func (c *Controller) CreateStoreVisitor(ctx *httppkg.Context) (any, error) {
 	}
 
 	var payload model.VisitorDefinition
-
 	if err := jsonx.Unmarshal(body, &payload); err != nil {
 		return nil, httppkg.NewError(http.StatusBadRequest, fmt.Sprintf("parse JSON error: %v", err))
 	}
@@ -456,12 +369,10 @@ func (c *Controller) CreateStoreVisitor(ctx *httppkg.Context) (any, error) {
 	if err := payload.Validate("", false); err != nil {
 		return nil, httppkg.NewError(http.StatusBadRequest, err.Error())
 	}
-
 	cfg, err := payload.ToConfigurer()
 	if err != nil {
 		return nil, httppkg.NewError(http.StatusBadRequest, err.Error())
 	}
-
 	created, err := c.manager.CreateStoreVisitor(cfg)
 	if err != nil {
 		return nil, c.toHTTPError(err)
@@ -471,13 +382,11 @@ func (c *Controller) CreateStoreVisitor(ctx *httppkg.Context) (any, error) {
 	if err != nil {
 		return nil, httppkg.NewError(http.StatusInternalServerError, err.Error())
 	}
-
 	return resp, nil
 }
 
 func (c *Controller) UpdateStoreVisitor(ctx *httppkg.Context) (any, error) {
 	name := ctx.Param("name")
-
 	if name == "" {
 		return nil, httppkg.NewError(http.StatusBadRequest, "visitor name is required")
 	}
@@ -488,7 +397,6 @@ func (c *Controller) UpdateStoreVisitor(ctx *httppkg.Context) (any, error) {
 	}
 
 	var payload model.VisitorDefinition
-
 	if err := jsonx.Unmarshal(body, &payload); err != nil {
 		return nil, httppkg.NewError(http.StatusBadRequest, fmt.Sprintf("parse JSON error: %v", err))
 	}
@@ -496,12 +404,10 @@ func (c *Controller) UpdateStoreVisitor(ctx *httppkg.Context) (any, error) {
 	if err := payload.Validate(name, true); err != nil {
 		return nil, httppkg.NewError(http.StatusBadRequest, err.Error())
 	}
-
 	cfg, err := payload.ToConfigurer()
 	if err != nil {
 		return nil, httppkg.NewError(http.StatusBadRequest, err.Error())
 	}
-
 	updated, err := c.manager.UpdateStoreVisitor(name, cfg)
 	if err != nil {
 		return nil, c.toHTTPError(err)
@@ -511,13 +417,11 @@ func (c *Controller) UpdateStoreVisitor(ctx *httppkg.Context) (any, error) {
 	if err != nil {
 		return nil, httppkg.NewError(http.StatusInternalServerError, err.Error())
 	}
-
 	return resp, nil
 }
 
 func (c *Controller) DeleteStoreVisitor(ctx *httppkg.Context) (any, error) {
 	name := ctx.Param("name")
-
 	if name == "" {
 		return nil, httppkg.NewError(http.StatusBadRequest, "visitor name is required")
 	}
@@ -525,7 +429,6 @@ func (c *Controller) DeleteStoreVisitor(ctx *httppkg.Context) (any, error) {
 	if err := c.manager.DeleteStoreVisitor(name); err != nil {
 		return nil, c.toHTTPError(err)
 	}
-
 	return nil, nil
 }
 
