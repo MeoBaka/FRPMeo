@@ -14,6 +14,8 @@
 
 package main
 
+//go:debug multipathtcp=0
+
 import (
 	_ "github.com/fatedier/frp/pkg/metrics"
 	"github.com/fatedier/frp/pkg/util/system"
