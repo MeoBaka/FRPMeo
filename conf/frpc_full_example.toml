@@ -157,8 +157,8 @@ transport.tls.enable = true
 # transport.tls.disableCustomTLSFirstByte = true
 
 # Heartbeat configure, it's not recommended to modify the default value.
-# The default value of heartbeatInterval is 10 and heartbeatTimeout is 90. Set negative value
-# to disable it.
+# When tcpMux = true (default): heartbeatInterval = -1, heartbeatTimeout = -1 (disabled; tcpMux handles keepalive).
+# When tcpMux = false: heartbeatInterval = 30, heartbeatTimeout = 90.
 # transport.heartbeatInterval = 30
 # transport.heartbeatTimeout = 90
 

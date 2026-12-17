@@ -45,7 +45,8 @@ transport.maxPoolCount = 5
 # transport.tcpMuxKeepaliveInterval = 30
 # transport.tcpKeepalive = 7200
 
-# Heartbeat timeout (seconds). Default 90. Negative = disabled.
+# Heartbeat timeout (seconds). Default 90 when tcpMux = false; -1 (disabled) when tcpMux = true.
+# Do not uncomment this while tcpMux is on (the default) — it will kick clients after 90 s.
 # transport.heartbeatTimeout = 90
 
 # TLS: force = true means ONLY accept TLS connections (reject non-TLS clients).
