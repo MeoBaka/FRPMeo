@@ -7,7 +7,9 @@
 >
 > This README **only describes the parts that were added/changed** compared to the original frp. Everything else
 > (tcp, udp, http, https, tcpmux, stcp, sudp, xtcp, plugins, the basic dashboard, general
-> installation…) works exactly like the original — read the documentation at the link above.
+> installation…) works exactly like the original — read the documentation at the link above. The
+> [overview](#overview--proxy-types-and-transports) lists the original types too, to show where the new
+> ones fit.
 
 **Fork version:** `1.10.87.0.72.1.13 [DEV]` · **Branch:** `meobaka` (fork 1.10, merged with upstream v0.72.1)
 
@@ -17,21 +19,83 @@
 
 | Category | Change |
 |---|---|
-| New types | `xudp`, `xtcp+xudp`, `tcp+udp`, `stcp+sudp`, `mc` (Minecraft Java host routing, issue [#5390](https://github.com/fatedier/frp/issues/5390)), `pe` (Minecraft Bedrock host routing) |
+| New types | `xudp`, `xtcp+xudp`, `tcp+udp`, `stcp+sudp`, `mc` (Minecraft Java host routing, issue [#5390](https://github.com/fatedier/frp/issues/5390)), `pe` (Minecraft Bedrock host routing) ([section 1](#1-new-types)) |
+| P2P | Open P2P tunnels, those of `xtcp` included, **keep working while frps is down**, and their traffic is counted on the frps dashboard |
 | Security | Default `transport.wireProtocol` switched **v1 → v2** (v1 kept as an option) |
 | Security | Per-proxy **secure access**: visitors present a key (link, sign-in prompt, HTTP header/form/JSON, bearer token or first line) before frps forwards anything; allowed/trusted IP lists; anti-spam bans ([section 7](#7-secure-access--lock-a-proxy-behind-a-key)) |
 | Security | Native **firewall** on frps: allow/deny rules by IP, CIDR or domain and port, plus an optional blacklist provider (FRPControl or any HTTP API), managed from the frps dashboard ([section 8](#8-firewall--rules-and-a-blacklist-provider)) |
+| Security | Dashboards can be limited to a list of addresses and ban whoever keeps guessing the password ([section 9](#9-other-settings-only-this-fork-has)) |
+| Limits | A bandwidth ceiling per proxy on frps that no client can raise ([section 9](#9-other-settings-only-this-fork-has)) |
 | Bug fix | Reconnect getting stuck after `i/o deadline reached` on v2 (issue [#5355](https://github.com/fatedier/frp/issues/5355)) |
-| Dashboard | frpc admin API + Vue UI with full support for the new types |
+| Dashboard | frpc admin API + Vue UI with full support for the new types, and a page for the client's own settings ([section 4](#4-dashboard)) |
 | Examples | `examples/frpc_example.toml`, `examples/frps_example.toml` (fully commented) |
+
+---
+
+## Overview — proxy types and transports
+
+This version has **14 proxy types**, 8 from the original frp and 6 added by this fork, and
+**5 transports** between frpc and frps. Every type works over every transport.
+
+### Proxy types
+
+**From the original frp (8):**
+
+| Type | Used for | How users get in | Notes |
+|---|---|---|---|
+| `tcp` | A TCP port | Public port on frps | |
+| `udp` | A UDP port | Public port on frps | |
+| `http` | Web sites over HTTP | `vhostHTTPPort` of frps | Routed by domain or subdomain, and by path |
+| `https` | Web sites over HTTPS | `vhostHTTPSPort` of frps | Routed by domain. frps passes the TLS on unopened: it ends at your web server, or at frpc with the `https2http` plugin |
+| `tcpmux` | Many TCP services on one port | `tcpmuxHTTPConnectPort` of frps | Routed by host, for clients that can send HTTP CONNECT |
+| `stcp` | Private TCP | Visitor, relayed by frps | Opens no public port |
+| `sudp` | Private UDP | Visitor, relayed by frps | Opens no public port |
+| `xtcp` | P2P TCP | Visitor, straight to the other frpc | NAT hole punching; `fallbackTo` names an `stcp` visitor to use when it fails |
+
+**Added by this fork (6)**, described in [section 1](#1-new-types):
+
+| Type | Used for | How users get in | Notes |
+|---|---|---|---|
+| `xudp` | P2P UDP | Visitor, straight to the other frpc | NAT hole punching, low latency; no fallback |
+| `xtcp+xudp` | P2P TCP and UDP, e.g. Remote Desktop | Visitor, straight to the other frpc | One hole for both, **falls back to frps by itself** on a difficult NAT |
+| `tcp+udp` | TCP and UDP on the same port | Public port on frps | One proxy instead of two |
+| `stcp+sudp` | Private TCP and UDP | Visitor, relayed by frps | One proxy and one visitor instead of two of each |
+| `mc` | Many Minecraft Java servers on one port | Public TCP port on frps | Routed by the address the player typed |
+| `pe` | Many Minecraft Bedrock servers on one port | Public UDP port on frps | Routed by the address the player typed; the router runs on frpc |
+
+"Visitor" means that the machine getting in runs frpc too, with a `[[visitors]]` entry of the same type
+and the same `secretKey`.
+
+### Transports
+
+`transport.protocol` on frpc selects how it connects to frps. This has nothing to do with the proxy type.
+
+| Protocol | Over | frps needs | Notes |
+|---|---|---|---|
+| `tcp` | TCP | `bindPort` | The default |
+| `kcp` | UDP | `kcpBindPort` | Faster than TCP on a network that loses packets, for some extra bandwidth |
+| `quic` | UDP | `quicBindPort` | Has TLS and multiplexing of its own, so `tcpMux` does not apply |
+| `websocket` | TCP | `bindPort` | Gets through HTTP proxies and CDNs |
+| `wss` | TCP | `bindPort`, behind something that ends the TLS | Looks like ordinary HTTPS on the way. **frps does not accept it directly**: put a CDN, a reverse proxy or frpc's `https2http` plugin in front |
+
+With `kcp` and `quic`, `serverPort` on frpc is that UDP port, which may have the same number as `bindPort`.
+All but `quic` carry everything over one connection through `transport.tcpMux`, on by default and the same on
+both sides.
+
+P2P visitors (`xtcp`, `xudp`, `xtcp+xudp`) also have a `protocol`, either `quic` (the default) or `kcp`. That
+one is for the tunnel between the two frpc, whatever `transport.protocol` is.
 
 ---
 
 ## 1. New types
 
-All the types below are **real types** — fully registered on both frpc and frps. The first four merge
+All the types below are **real types** — fully registered on both frpc and frps, so frps has to be this fork
+too: the original one refuses them with `unknown proxy type`. `xtcp+xudp`, `tcp+udp` and `stcp+sudp` merge
 **TCP+UDP into a single proxy** (shown as exactly **1 proxy** on the dashboard, not "sugar" that silently
-splits into multiple proxies); the last, `mc`, adds **Minecraft host-based routing**.
+splits into multiple proxies); `xudp` is for UDP alone; `mc` and `pe` add **Minecraft host-based routing**.
+
+**Open P2P tunnels outlive frps.** frps is only needed to punch the hole. While it is down or restarting, the
+visitors of `xudp`, `xtcp+xudp` and `xtcp` keep their tunnel and keep accepting new connections through it.
 
 ### `xudp` — P2P UDP NAT hole punching
 
@@ -58,7 +122,8 @@ bindPort = 27015
 protocol = "quic"     # "quic" (default) or "kcp" — reliable tunnel over the UDP hole
 ```
 
-> Unlike `xtcp`: `xudp` **has no** `fallbackTo` (UDP packet loss is normal).
+> Unlike `xtcp`: `xudp` **has no** `fallbackTo`. Where a hole may not be possible, use `xtcp+xudp`, which
+> falls back to frps by itself.
 
 ### `xtcp+xudp` — combine TCP + UDP over **a single NAT hole** (tailscale-style)
 
@@ -72,6 +137,12 @@ CGNAT), it **automatically switches to relay via frps** (like `stcp+sudp`) — f
 UDP**, with no extra visitor to declare. The provider pre-registers the relay path itself; the hole-punch
 work-conn is marked `protocol="nathole"`, while the relay conn carries the same 1-byte tag, inside the
 encryption that frps ends on each side.
+
+**UDP moves back to the tunnel** (1.10.87 and later). The hole often opens only after the first packets have
+gone through frps. From then on new UDP flows take the tunnel, and those already on the relay follow once they
+have been quiet for 30 seconds. They are not moved while in use: the local service would see them come from
+another port, which a game server takes for another player. If the tunnel dies while the relay is still open,
+UDP goes back to it at once. A TCP connection stays on the path it started on.
 
 ```toml
 # Provider side (machine with RDP)
@@ -116,6 +187,10 @@ remotePort = 9000     # public TCP+UDP port on frps
 The secret version of `tcp+udp`: it opens no public port and is reached through a **visitor** that
 holds the same `secretKey`. On frps it looks exactly like stcp/sudp (a single secret listener); the TCP/UDP
 splitting lives entirely on the client via a 1-byte tag per stream (inside the encryption, which frps ends on each side).
+
+> With `transport.useEncryption` or `transport.useCompression`, `stcp+sudp` needs **1.10.86 or later on both
+> frpc**; before that the relay did not work with either option. The same goes for `xtcp+xudp` when it falls
+> back to frps.
 
 ```toml
 # Provider side
@@ -198,27 +273,17 @@ remotePort = 19132                          # public UDP port on frps
 > token, WaterdogPE-style. Bedrock protocol support tracks the bundled gophertunnel version. Only `frpc`
 > carries the Bedrock stack — `frps` stays clean.
 
-**Quick comparison of the 6 types:**
-
-| Type | Path | Visitor needed? | Used for |
-|---|---|---|---|
-| `xudp` | P2P NAT hole punching | Yes | Low-latency P2P UDP |
-| `xtcp+xudp` | P2P NAT hole punching (1 hole, TCP+UDP), **auto-falls back to relay on difficult NAT** | Yes | Remote Desktop P2P (reliable) |
-| `tcp+udp` | Relay via a public frps port | No | TCP+UDP services with a public port |
-| `stcp+sudp` | Secret relay via frps | Yes | Private TCP+UDP services |
-| `mc` | Host-routed relay via frps (Minecraft Java handshake) | No | Many Java servers on one public port |
-| `pe` | Bedrock router on frpc (frps tunnels UDP) | No | Many Bedrock (PE) servers on one UDP port |
-
 ---
 
 ## 2. Default `wireProtocol = v2`
 
 The `transport.wireProtocol` default is switched from **v1 → v2** because v1 has weak security. v2 uses
-a new codec with AEAD encryption. The original v1 is **kept intact** and can still be re-enabled:
+a new codec with AEAD encryption. The original v1 is **kept intact** and can still be re-enabled, which is
+needed to reach an frps older than v0.69.0:
 
 ```toml
 [transport]
-wireProtocol = "v1"   # force v1 if backward compatibility is needed
+wireProtocol = "v1"   # only for an frps that does not know v2
 ```
 
 Declare nothing → v2 runs. frps auto-detects v1/v2 via a magic number, so the two sides don't need
@@ -230,30 +295,53 @@ to be matched manually.
 
 Original symptom: *"出现 i/o deadline reached 后大概率不能重连"* — after hitting
 `i/o deadline reached`, frpc logs in again with the old `runID` but keeps failing forever, forcing you to
-restart frpc. This fork **resets the `runID` after 3 consecutive failed logins** so that the next
+restart frpc. This fork **resets the `runID` after 3 failed logins** so that the next
 attempt is a fresh, clean login session (like a restart), enabling self-recovery.
+
+Only logins that reached frps count (1.10.87 and later). While frps cannot be reached at all, frpc keeps its
+`runID`: frps may still be holding the old session, and without the `runID` the proxies would be refused with
+"proxy already exists" until frps notices that the old connection is dead.
 
 ---
 
 ## 4. Dashboard
 
-The frpc admin API and the Vue UI (`web/frpc`) have been updated to create/edit/display the new
-types (`xudp`, `xtcp+xudp`, `tcp+udp`, `stcp+sudp`) as real proxies/visitors.
+**frpc** — the admin API and the Vue UI (`web/frpc`) create, edit and display all six new types as real
+proxies, and as visitors where they have one. New besides that:
+
+- a **Secure Access** section on every public proxy ([section 7](#7-secure-access--lock-a-proxy-behind-a-key));
+- a **Settings** page for everything above the proxies: server address, transport, TLS, auth, the dashboard
+  itself and the log. **Restart frpc** after saving it: a reload only applies proxies and visitors. Comments in
+  the config file are not kept.
+
+**frps** — the UI (`web/frps`) lists the new types and has a **Firewall** page
+([section 8](#8-firewall--rules-and-a-blacklist-provider)). It also shows the traffic and connections of P2P
+tunnels. Those never pass through frps, so the frpc on the provider side reports them every 10 seconds.
 
 ---
 
 ## 5. Build
 
-```bash
-# Quick build for dev (skip embedding the web assets):
-go build -tags noweb -o bin/frpc.exe ./cmd/frpc
-go build -tags noweb -o bin/frps.exe ./cmd/frps
+Building needs Go 1.26 or later, and Node 22.18+ or 24.11+ for the dashboards. With make, `make web build`
+does everything. The same steps by hand, here for Windows:
 
-# Full build with dashboard: build the web first, then build Go:
-cd web/frpc && npm install && npm run build && cd ../..
-go build -o bin/frpc.exe ./cmd/frpc
-go build -o bin/frps.exe ./cmd/frps
+```bash
+# 1. The dashboards, which get embedded into the binaries:
+cd web
+npm install
+npm run build --workspace frps
+npm run build --workspace frpc
+cd ..
+
+# 2. The binaries:
+go build -trimpath -ldflags "-s -w" -tags frps -o bin/frps.exe ./cmd/frps
+go build -trimpath -ldflags "-s -w" -tags frpc -o bin/frpc.exe ./cmd/frpc
 ```
+
+- Keep `-tags frps`. Without it frps is built with the client side in it, including the Bedrock stack of `pe`.
+- For a quick dev build without the dashboards, skip step 1 and use `-tags frps,noweb` and `-tags frpc,noweb`.
+- For Windows Server 2012 R2, build with Go 1.26 (`GOTOOLCHAIN=go1.26.12`): programs built with Go 1.27 do not
+  start there.
 
 Binaries are emitted to the `bin/` directory. Verify the sample configs:
 
@@ -266,8 +354,9 @@ Binaries are emitted to the `bin/` directory. Verify the sample configs:
 
 ## 6. Configuration examples
 
-`examples/frpc_example.toml` and `examples/frps_example.toml` are complete configuration sets,
-with English comments on every entry — including all of the new types above.
+`examples/frpc_example.toml` and `examples/frps_example.toml` are configuration sets for both sides,
+with English comments on every entry — including all of the new types above. Secure access is in
+`conf/frpc_full_example.toml`.
 
 ---
 
@@ -332,9 +421,9 @@ The frpc dashboard has a **Secure Access** section with a switch for each method
 ready-to-copy examples; the frps dashboard shows the settings but never the key.
 
 - frpc refuses to start a secure proxy on an frps that does not support it — an older frps would
-  silently serve it unlocked — or that does not know the methods it uses (`basic`, `header`, `form`,
-  `json` and `bearer` need an frps from this version on). frps rejects methods the proxy type cannot
-  carry (`line` on `http`, `https` and `mc`).
+  silently serve it unlocked — or that does not know what it uses: `basic`, `header`, `form`, `json` and
+  `bearer` need an frps of 1.10.83 or later, `secure.credentials` one of 1.10.85 or later. frps rejects
+  methods the proxy type cannot carry (`line` on `http`, `https` and `mc`).
 - The unit of trust is the IP address: everyone behind the same NAT shares an unlock, and the address
   is the one frps sees directly (a CDN in front of frps hides visitors' real IPs).
 - Not available with `loadBalancer.group`, nor on `stcp`/`sudp`/`xtcp` and their merged types, which
@@ -355,7 +444,9 @@ A connection is decided in this order:
    so a rule naming a dynamic-DNS name keeps following its address.
 2. **Blacklist provider** (optional) — for an address no rule names, frps asks an FRPControl service
    (URL + API key) or any HTTP API (URL, method, headers, JSON path) whether it is listed, and caches
-   the answer (`cacheTTLSec`, default 300).
+   the answer (`cacheTTLSec`, default 300). The first connection from a new address does not wait for the
+   answer, so a listed address can get one through; **Wait for the first answer** makes proxies wait instead.
+   With a default policy of deny the provider is not asked, as those addresses are refused anyway.
 3. **Default policy** — allow or deny.
 
 User connections to every proxy are checked. The control port (with the kcp, quic and ssh gateway
@@ -365,7 +456,7 @@ are on.
 When the provider cannot be reached:
 
 - The control port and the dashboard stay open — they never refuse anyone because the provider is down.
-  Builds before this one did, and when the provider was published through one of frps' own clients,
+  Builds before 1.10.83 did, and when the provider was published through one of frps' own clients,
   that client could never log back in to bring it back.
 - Proxies keep each address's last answer (for up to a day) and treat an address the provider has never
   answered for as **Fail-open** says — off by default, which refuses it.
@@ -373,6 +464,27 @@ When the provider cannot be reached:
 
 The firewall decides who may connect, not how often: there is no rate limiting. Floods have to be
 stopped in front of frps, by the host firewall or the hosting provider.
+
+---
+
+## 9. Other settings only this fork has
+
+| Setting | In | What it does |
+|---|---|---|
+| `webServer.allowCIDRs` | frps and frpc | Addresses and CIDRs that may open the dashboard; everybody else is cut off before the login. Empty (default) = everybody |
+| `webServer.maxLoginFailures` | frps and frpc | Bans an address after this many wrong passwords. 0 (default) = off |
+| `webServer.loginBanSeconds` | frps and frpc | How long such a ban lasts. Default 600 |
+| `maxBandwidthPerProxy` | frps | The most any one proxy may move through frps, both directions together. Holds whatever the client sets as its own `transport.bandwidthLimit`. P2P traffic does not pass through frps, so it is not limited. Default: no limit |
+| `udpSessionTimeout` | frps | Seconds without a packet after which a UDP user no longer counts as a connection on the dashboard, where it can stay up to half as long again. Default 15 |
+
+```toml
+# frps.toml
+webServer.allowCIDRs = ["127.0.0.1", "203.0.113.0/24"]
+webServer.maxLoginFailures = 3
+webServer.loginBanSeconds = 600
+maxBandwidthPerProxy = "10MB"     # per second; KB or MB
+udpSessionTimeout = 15
+```
 
 ---
 
