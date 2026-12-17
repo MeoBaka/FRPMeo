@@ -19,6 +19,8 @@ import (
 	"fmt"
 	"net"
 	"strconv"
+
+	netpkg "github.com/fatedier/frp/pkg/util/net"
 )
 
 // errSecureNoHTTPPort is returned for a secure https proxy that could only be
@@ -66,7 +68,7 @@ func (pxy *BaseProxy) listenForSecureKnocks(port int) (int, error) {
 	if _, err := pxy.rc.TCPPortManager.Acquire(pxy.name, port); err != nil {
 		return fail(err)
 	}
-	l, err := net.Listen("tcp", net.JoinHostPort(pxy.serverCfg.ProxyBindAddr, strconv.Itoa(port)))
+	l, err := netpkg.ListenTCP(net.JoinHostPort(pxy.serverCfg.ProxyBindAddr, strconv.Itoa(port)))
 	if err != nil {
 		pxy.rc.TCPPortManager.Release(port)
 		return fail(err)

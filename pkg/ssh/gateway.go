@@ -105,7 +105,7 @@ func NewGateway(
 		}, nil
 	}
 
-	ln, err := net.Listen("tcp", net.JoinHostPort(bindAddr, strconv.Itoa(cfg.BindPort)))
+	ln, err := netpkg.ListenTCP(net.JoinHostPort(bindAddr, strconv.Itoa(cfg.BindPort)))
 	if err != nil {
 		return nil, err
 	}

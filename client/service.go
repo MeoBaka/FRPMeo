@@ -375,7 +375,7 @@ func (svr *Service) keepControllerWorking() {
 func (svr *Service) loopLoginUntilSuccess(maxInterval time.Duration, firstLoginExit bool) {
 	xl := xlog.FromContextSafe(svr.ctx)
 
-	consecutiveFailures := 0
+	failedLogins := 0
 	loginFunc := func() (bool, error) {
 		xl.Infof("try to connect to server...")
 		dialer := &controlSessionDialer{
@@ -388,16 +388,22 @@ func (svr *Service) loopLoginUntilSuccess(maxInterval time.Duration, firstLoginE
 		}
 		sessionCtx, err := dialer.Dial(svr.runID)
 		if err != nil {
-			consecutiveFailures++
 			xl.Warnf("connect to server error: %v", err)
+			// Only a login that got no answer says anything about the session
+			// frps holds. While the network is down frps may still be holding it,
+			// and coming back without its run id means waiting for frps to notice
+			// that the old connection is dead: "proxy already exists" until then.
+			if _, unreachable := errors.AsType[*connectError](err); !unreachable {
+				failedLogins++
+			}
 			// If re-login with the previous run id keeps failing (e.g. a stale
 			// server-side session lingers and never returns LoginResp, which the
 			// client observes as "i/o deadline reached"), fall back to a fresh
 			// login just like a manual frpc restart would, so the client recovers
 			// on its own instead of being stuck reconnecting forever.
-			if svr.runID != "" && consecutiveFailures >= 3 {
-				xl.Infof("re-login with run id [%s] failed %d consecutive times, retrying as a fresh client",
-					svr.runID, consecutiveFailures)
+			if svr.runID != "" && failedLogins >= 3 {
+				xl.Infof("re-login with run id [%s] failed %d times, retrying as a fresh client",
+					svr.runID, failedLogins)
 				svr.runID = ""
 			}
 			if firstLoginExit {
@@ -405,7 +411,7 @@ func (svr *Service) loopLoginUntilSuccess(maxInterval time.Duration, firstLoginE
 			}
 			return false, err
 		}
-		consecutiveFailures = 0
+		failedLogins = 0
 
 		svr.runID = sessionCtx.RunID
 		xl.AddPrefix(xlog.LogPrefix{Name: "runID", Value: svr.runID})

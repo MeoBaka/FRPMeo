@@ -125,7 +125,7 @@ func newServer(bindAddr string, port int, user, password string, tlsConfig *v1.T
 	s.authMiddleware = s.auth.Middleware
 
 	// Bind only after all fallible preparation so an error cannot leak the listener.
-	ln, err := net.Listen("tcp", addr)
+	ln, err := netpkg.ListenTCP(addr)
 	if err != nil {
 		return nil, err
 	}

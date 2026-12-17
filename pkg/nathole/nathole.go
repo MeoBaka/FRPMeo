@@ -262,6 +262,8 @@ func MakeHole(ctx context.Context, listenConn *net.UDPConn, m *msg.NatHoleResp, 
 		raddr *net.UDPAddr
 	}
 	resultCh := make(chan result)
+	done := make(chan struct{})
+	defer close(done)
 	for _, conn := range listenConns {
 		go func(lConn *net.UDPConn) {
 			addr, err := waitDetectMessage(ctx, lConn, m.Sid, key, timeout, m.DetectBehavior.Role)
@@ -269,9 +271,11 @@ func MakeHole(ctx context.Context, listenConn *net.UDPConn, m *msg.NatHoleResp, 
 				lConn.Close()
 				return
 			}
+			// The message may have arrived before anybody waits for a result, so
+			// hold on to the hole until it is taken or no longer wanted.
 			select {
 			case resultCh <- result{lConn: lConn, raddr: addr}:
-			default:
+			case <-done:
 				lConn.Close()
 			}
 		}(conn)

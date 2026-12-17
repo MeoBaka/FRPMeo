@@ -100,7 +100,7 @@ func (pxy *TCPUDPProxy) Run() (remoteAddr string, err error) {
 	pxy.trackPeers()
 
 	// --- TCP listener ---
-	listener, errRet := net.Listen("tcp", net.JoinHostPort(pxy.serverCfg.ProxyBindAddr, strconv.Itoa(pxy.realBindPort)))
+	listener, errRet := netpkg.ListenTCP(net.JoinHostPort(pxy.serverCfg.ProxyBindAddr, strconv.Itoa(pxy.realBindPort)))
 	if errRet != nil {
 		err = errRet
 		return

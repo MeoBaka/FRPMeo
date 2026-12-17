@@ -198,7 +198,7 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
 	if cfg.TCPMuxHTTPConnectPort > 0 {
 		var l net.Listener
 		address := net.JoinHostPort(cfg.ProxyBindAddr, strconv.Itoa(cfg.TCPMuxHTTPConnectPort))
-		l, err = net.Listen("tcp", address)
+		l, err = netpkg.ListenTCP(address)
 		if err != nil {
 			return nil, fmt.Errorf("create server listener error, %v", err)
 		}
@@ -242,7 +242,7 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
 
 	// Listen for accepting connections from client.
 	address := net.JoinHostPort(cfg.BindAddr, strconv.Itoa(cfg.BindPort))
-	ln, err := net.Listen("tcp", address)
+	ln, err := netpkg.ListenTCP(address)
 	if err != nil {
 		return nil, fmt.Errorf("create server listener error, %v", err)
 	}
@@ -343,7 +343,7 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
 		if httpMuxOn {
 			l = svr.muxer.ListenHTTP(1)
 		} else {
-			l, err = net.Listen("tcp", address)
+			l, err = netpkg.ListenTCP(address)
 			if err != nil {
 				return nil, fmt.Errorf("create vhost http listener error, %v", err)
 			}
@@ -363,7 +363,7 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
 			l = svr.muxer.ListenHTTPS(1)
 		} else {
 			address := net.JoinHostPort(cfg.ProxyBindAddr, strconv.Itoa(cfg.VhostHTTPSPort))
-			l, err = net.Listen("tcp", address)
+			l, err = netpkg.ListenTCP(address)
 			if err != nil {
 				return nil, fmt.Errorf("create server listener error, %v", err)
 			}

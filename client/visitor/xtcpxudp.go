@@ -80,7 +80,7 @@ func (sv *XTCPXUDPVisitor) Run() (err error) {
 	xl := xlog.FromContextSafe(sv.ctx)
 	if sv.cfg.BindPort > 0 {
 		// local TCP listener
-		sv.l, err = net.Listen("tcp", net.JoinHostPort(sv.cfg.BindAddr, strconv.Itoa(sv.cfg.BindPort)))
+		sv.l, err = netpkg.ListenTCP(net.JoinHostPort(sv.cfg.BindAddr, strconv.Itoa(sv.cfg.BindPort)))
 		if err != nil {
 			return
 		}

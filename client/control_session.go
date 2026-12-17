@@ -46,10 +46,20 @@ type controlSessionDialer struct {
 	connectorCreator func(context.Context, *v1.ClientCommonConfig) Connector
 }
 
+const loginTimeout = 10 * time.Second
+
+// connectError is a Dial that ended before there was a connection to log in on.
+type connectError struct {
+	err error
+}
+
+func (e *connectError) Error() string { return e.err.Error() }
+func (e *connectError) Unwrap() error { return e.err }
+
 func (d *controlSessionDialer) Dial(previousRunID string) (*SessionContext, error) {
 	connector := d.connectorCreator(d.ctx, d.common)
 	if err := connector.Open(); err != nil {
-		return nil, err
+		return nil, &connectError{err}
 	}
 
 	success := false
@@ -61,7 +71,7 @@ func (d *controlSessionDialer) Dial(previousRunID string) (*SessionContext, erro
 
 	conn, err := connector.Connect()
 	if err != nil {
-		return nil, err
+		return nil, &connectError{err}
 	}
 	defer func() {
 		if !success {
@@ -135,6 +145,13 @@ type loginExchangeResult struct {
 }
 
 func (d *controlSessionDialer) exchangeLogin(conn net.Conn, loginMsg *msg.Login) (*loginExchangeResult, error) {
+	if err := conn.SetDeadline(time.Now().Add(loginTimeout)); err != nil {
+		return nil, err
+	}
+	defer func() {
+		_ = conn.SetDeadline(time.Time{})
+	}()
+
 	rw := msg.NewV1ReadWriter(conn)
 	var wireConn *wire.Conn
 	var clientHello wire.ClientHello
@@ -168,11 +185,6 @@ func (d *controlSessionDialer) exchangeLogin(conn net.Conn, loginMsg *msg.Login)
 	if err := rw.WriteMsg(loginMsg); err != nil {
 		return nil, err
 	}
-
-	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
-	defer func() {
-		_ = conn.SetReadDeadline(time.Time{})
-	}()
 
 	var cryptoContext *wire.CryptoContext
 	var udpPacketCodec string

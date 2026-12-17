@@ -18,6 +18,7 @@ import (
 	"net"
 	"strconv"
 
+	netpkg "github.com/fatedier/frp/pkg/util/net"
 	"github.com/fatedier/frp/server/ports"
 )
 
@@ -84,7 +85,7 @@ func (tg *TCPGroup) Listen(proxyName string, group string, groupKey string, addr
 		if err != nil {
 			return
 		}
-		tcpLn, errRet := net.Listen("tcp", net.JoinHostPort(addr, strconv.Itoa(realPort)))
+		tcpLn, errRet := netpkg.ListenTCP(net.JoinHostPort(addr, strconv.Itoa(realPort)))
 		if errRet != nil {
 			tg.ctl.portManager.Release(realPort)
 			err = errRet

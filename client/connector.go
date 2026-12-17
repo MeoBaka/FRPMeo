@@ -17,6 +17,7 @@ package client
 import (
 	"context"
 	"crypto/tls"
+	"fmt"
 	"net"
 	"strconv"
 	"strings"
@@ -81,15 +82,22 @@ type defaultConnectorImpl struct {
 	ctx context.Context
 	cfg *v1.ClientCommonConfig
 
+	// handshakeTimeout bounds everything between the dial and the first byte of
+	// frp's own protocol: the proxy, websocket and TLS handshakes.
+	handshakeTimeout time.Duration
+
 	muxSession *fmux.Session
 	quicConn   *quic.Conn
 	closeOnce  sync.Once
 }
 
+const minHandshakeTimeout = 10 * time.Second
+
 func NewConnector(ctx context.Context, cfg *v1.ClientCommonConfig) Connector {
 	return &defaultConnectorImpl{
-		ctx: ctx,
-		cfg: cfg,
+		ctx:              ctx,
+		cfg:              cfg,
+		handshakeTimeout: max(time.Duration(cfg.Transport.DialServerTimeout)*time.Second, minHandshakeTimeout),
 	}
 }
 
@@ -207,17 +215,44 @@ func (c *defaultConnectorImpl) realConnect() (net.Conn, error) {
 		}
 	}
 
-	proxyType, addr, auth, err := libnet.ParseProxyURL(c.cfg.Transport.ProxyURL)
+	proxyType, proxyAddr, auth, err := libnet.ParseProxyURL(c.cfg.Transport.ProxyURL)
 	if err != nil {
 		xl.Errorf("fail to parse proxy url")
 		return nil, err
 	}
-	dialOptions := []libnet.DialOption{}
+
+	// A server that accepts the connection and then says nothing must not hold
+	// the client for good. The deadline covers every hook below, so it is set by
+	// the first one.
+	var rawConn net.Conn
+	stopWatch := func() bool { return true }
+	dialOptions := []libnet.DialOption{
+		libnet.WithAfterHook(libnet.AfterHook{
+			Priority: 1,
+			Hook: func(ctx context.Context, conn net.Conn, _ string) (context.Context, net.Conn, error) {
+				rawConn = conn
+				stopWatch = context.AfterFunc(c.ctx, func() { _ = conn.Close() })
+				return ctx, conn, conn.SetDeadline(time.Now().Add(c.handshakeTimeout))
+			},
+		}),
+	}
+	defer func() { stopWatch() }()
+
+	serverAddr := net.JoinHostPort(c.cfg.ServerAddr, strconv.Itoa(c.cfg.ServerPort))
+	dialAddr := serverAddr
+	if proxyType != "" || proxyAddr != "" {
+		hook, err := netpkg.DialHookProxy(proxyType, proxyAddr, auth, serverAddr)
+		if err != nil {
+			return nil, err
+		}
+		dialAddr = proxyAddr
+		dialOptions = append(dialOptions, libnet.WithAfterHook(libnet.AfterHook{Priority: 2, Hook: hook}))
+	}
 	protocol := c.cfg.Transport.Protocol
 	switch protocol {
 	case "websocket":
 		protocol = "tcp"
-		dialOptions = append(dialOptions, libnet.WithAfterHook(libnet.AfterHook{Hook: netpkg.DialHookWebsocket(protocol, "")}))
+		dialOptions = append(dialOptions, libnet.WithAfterHook(libnet.AfterHook{Hook: netpkg.DialHookWebsocket(protocol, serverAddr)}))
 		dialOptions = append(dialOptions, libnet.WithAfterHook(libnet.AfterHook{
 			Hook: netpkg.DialHookCustomTLSHeadByte(tlsConfig != nil, lo.FromPtr(c.cfg.Transport.TLS.DisableCustomTLSFirstByte)),
 		}))
@@ -241,15 +276,23 @@ func (c *defaultConnectorImpl) realConnect() (net.Conn, error) {
 		libnet.WithProtocol(protocol),
 		libnet.WithTimeout(time.Duration(c.cfg.Transport.DialServerTimeout)*time.Second),
 		libnet.WithKeepAlive(time.Duration(c.cfg.Transport.DialServerKeepAlive)*time.Second),
-		libnet.WithProxy(proxyType, addr),
-		libnet.WithProxyAuth(auth),
 	)
-	conn, err := libnet.DialContext(
-		c.ctx,
-		net.JoinHostPort(c.cfg.ServerAddr, strconv.Itoa(c.cfg.ServerPort)),
-		dialOptions...,
-	)
-	return conn, err
+	conn, err := libnet.DialContext(c.ctx, dialAddr, dialOptions...)
+	if err != nil {
+		return nil, err
+	}
+	// Otherwise the handshake runs inside the first write, after the deadline.
+	if tlsConn, ok := conn.(*tls.Conn); ok {
+		if err := tlsConn.HandshakeContext(c.ctx); err != nil {
+			conn.Close()
+			return nil, fmt.Errorf("TLS handshake with server: %w", err)
+		}
+	}
+	if err := rawConn.SetDeadline(time.Time{}); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return conn, nil
 }
 
 func (c *defaultConnectorImpl) Close() error {
