@@ -44,14 +44,17 @@ make test
 | make test | all PASS |
 | make e2e | 299/301 pass, 2 skip |
 
-## CI (GitHub Actions)
+## CI (GitHub Actions) — runs automatically on push/PR
 
 | Workflow | Trigger | Checks |
 |----------|---------|--------|
-| `golangci-lint.yml` | push master/dev, PRs | golangci-lint v2.16.0 |
+| `golangci-lint.yml` | push master/meobaka/dev, PRs | golangci-lint v2.16.0 (gosec, staticcheck, ...) |
+| `security.yml` | push master/meobaka, PRs | go mod verify + govulncheck + gitleaks |
 | `codeql.yml` | push master/meobaka, PRs, weekly | CodeQL security-extended |
 | `build-and-push-image.yml` | push master | Docker image |
 | `goreleaser.yml` | tag push | Release binaries |
+
+> **Tip:** Push lên GitHub rồi xem tab **Actions** — không cần chạy local nữa trừ khi muốn kiểm tra nhanh trước khi push.
 
 ## False positives suppressed (.gitleaks.toml)
 

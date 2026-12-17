@@ -3,6 +3,7 @@ on:
   push:
     branches:
     - master
+    - meobaka
     - dev
   pull_request:
 permissions:
