@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/samber/lo"
 	"github.com/stretchr/testify/require"
 
 	v1 "github.com/fatedier/frp/pkg/config/v1"
@@ -31,7 +30,7 @@ func newTestConnector(t *testing.T, addr net.Addr, protocol, proxyURL string, tc
 	t.Helper()
 	cfg := &v1.ClientCommonConfig{ServerAddr: "127.0.0.1", ServerPort: addr.(*net.TCPAddr).Port}
 	cfg.Transport.Protocol = protocol
-	cfg.Transport.TCPMux = lo.ToPtr(tcpMux)
+	cfg.Transport.TCPMux = new(tcpMux)
 	require.NoError(t, cfg.Complete())
 	cfg.Transport.ProxyURL = proxyURL
 	c := NewConnector(context.Background(), cfg).(*defaultConnectorImpl)
