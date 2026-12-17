@@ -196,26 +196,14 @@ func (sv *XTCPXUDPVisitor) handleTCPConn(userConn net.Conn) {
 // to the local TCP service. Used when hole punching fails.
 func (sv *XTCPXUDPVisitor) relayTCPConn(userConn net.Conn) {
 	xl := xlog.FromContextSafe(sv.ctx)
-	visitorConn, err := sv.dialRawVisitorConn(sv.cfg.GetBaseConfig())
+	visitorConn, recycleFn, err := sv.dialRelayStream(sv.cfg.GetBaseConfig(), xtcpxudpStreamTagTCP)
 	if err != nil {
-		xl.Warnf("relay fallback dialRawVisitorConn error: %v", err)
-		return
-	}
-	defer visitorConn.Close()
-
-	// tag as TCP before any encryption wrapping (same framing as a tunnel stream)
-	if _, err := visitorConn.Write([]byte{xtcpxudpStreamTagTCP}); err != nil {
-		xl.Warnf("relay fallback write tcp tag error: %v", err)
-		return
-	}
-	remote, recycleFn, err := wrapVisitorConn(visitorConn, sv.cfg.GetBaseConfig())
-	if err != nil {
-		xl.Warnf("relay fallback wrapVisitorConn error: %v", err)
+		xl.Warnf("relay fallback for tcp error: %v", err)
 		return
 	}
 	defer recycleFn()
 
-	libio.Join(userConn, remote)
+	libio.Join(userConn, visitorConn)
 }
 
 // ---------------- UDP path (tag 0x02) ----------------
@@ -285,20 +273,7 @@ func (sv *XTCPXUDPVisitor) getNewUDPVisitorConn() (net.Conn, func(), error) {
 // the frps relay (the stcp+sudp fallback path). The returned conn feeds the same
 // udpWorker as a P2P tunnel stream.
 func (sv *XTCPXUDPVisitor) getRelayUDPVisitorConn() (net.Conn, func(), error) {
-	rawConn, err := sv.dialRawVisitorConn(sv.cfg.GetBaseConfig())
-	if err != nil {
-		return nil, func() {}, err
-	}
-	if _, err := rawConn.Write([]byte{xtcpxudpStreamTagUDP}); err != nil {
-		rawConn.Close()
-		return nil, func() {}, err
-	}
-	rwc, recycleFn, err := wrapVisitorConn(rawConn, sv.cfg.GetBaseConfig())
-	if err != nil {
-		rawConn.Close()
-		return nil, func() {}, err
-	}
-	return netpkg.WrapReadWriteCloserToConn(rwc, rawConn), recycleFn, nil
+	return sv.dialRelayStream(sv.cfg.GetBaseConfig(), xtcpxudpStreamTagUDP)
 }
 
 func (sv *XTCPXUDPVisitor) udpWorker(workConn net.Conn, firstPacket *msg.UDPPacket) {

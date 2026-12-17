@@ -220,6 +220,29 @@ func (v *BaseVisitor) dialRawVisitorConn(cfg *v1.VisitorBaseConfig) (net.Conn, e
 	return visitorConn, nil
 }
 
+// dialRelayStream opens a connection through frps to a merged proxy (stcp+sudp, or
+// xtcp+xudp falling back from P2P) and sends the tag telling the other side
+// whether tcp or udp follows. The tag goes inside the encryption and compression,
+// which frps takes off before passing the stream on: in front of them, frps would
+// read it as part of the ciphertext.
+func (v *BaseVisitor) dialRelayStream(cfg *v1.VisitorBaseConfig, tag byte) (net.Conn, func(), error) {
+	rawConn, err := v.dialRawVisitorConn(cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	rwc, recycleFn, err := wrapVisitorConn(rawConn, cfg)
+	if err != nil {
+		rawConn.Close()
+		return nil, nil, err
+	}
+	if _, err := rwc.Write([]byte{tag}); err != nil {
+		rawConn.Close()
+		recycleFn()
+		return nil, nil, fmt.Errorf("write stream tag: %w", err)
+	}
+	return netpkg.WrapReadWriteCloserToConn(rwc, rawConn), recycleFn, nil
+}
+
 func wrapVisitorConn(conn io.ReadWriteCloser, cfg *v1.VisitorBaseConfig) (io.ReadWriteCloser, func(), error) {
 	rwc := conn
 	if cfg.Transport.UseEncryption {

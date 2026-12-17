@@ -17,7 +17,6 @@
 package proxy
 
 import (
-	"io"
 	"net"
 	"reflect"
 	"strconv"
@@ -95,20 +94,19 @@ func (pxy *STCPSUDPProxy) Close() {
 
 func (pxy *STCPSUDPProxy) InWorkConn(conn net.Conn, m *msg.StartWorkConn) {
 	xl := pxy.xl
-	tag := make([]byte, 1)
-	if _, err := io.ReadFull(conn, tag); err != nil {
-		xl.Errorf("read stcp+sudp stream tag error: %v", err)
-		conn.Close()
+	tag, remote, recycleFn, err := pxy.openRelayStream(conn)
+	if err != nil {
+		xl.Errorf("open stcp+sudp stream error: %v", err)
 		return
 	}
-	switch tag[0] {
+	switch tag {
 	case stcpsudpStreamTagTCP:
 		// Reuse the standard TCP handler (dials LocalIP:LocalPort and joins).
-		pxy.HandleTCPWorkConnection(conn, m, pxy.encryptionKey)
+		pxy.serveTCPWorkConnection(conn, remote, recycleFn, m)
 	case stcpsudpStreamTagUDP:
-		pxy.handleUDPWorkConnection(conn)
+		pxy.handleUDPWorkConnection(netpkg.WrapReadWriteCloserToConn(remote, conn))
 	default:
-		xl.Warnf("unknown stcp+sudp stream tag: %d", tag[0])
+		xl.Warnf("unknown stcp+sudp stream tag: %d", tag)
 		conn.Close()
 	}
 }
@@ -116,18 +114,10 @@ func (pxy *STCPSUDPProxy) InWorkConn(conn net.Conn, m *msg.StartWorkConn) {
 // handleUDPWorkConnection bridges one tagged UDP work connection to the local UDP
 // service. It mirrors SUDPProxy.InWorkConn in sudp.go (same encryption key,
 // heartbeat, and forwarder wiring).
-func (pxy *STCPSUDPProxy) handleUDPWorkConnection(conn net.Conn) {
+func (pxy *STCPSUDPProxy) handleUDPWorkConnection(workConn net.Conn) {
 	xl := pxy.xl
-	xl.Infof("incoming a new work connection for stcp+sudp udp side, %s", conn.RemoteAddr().String())
+	xl.Infof("incoming a new work connection for stcp+sudp udp side, %s", workConn.RemoteAddr().String())
 
-	remote, _, err := pxy.wrapWorkConn(conn, pxy.encryptionKey)
-	if err != nil {
-		xl.Errorf("wrap work connection: %v", err)
-		conn.Close()
-		return
-	}
-
-	workConn := netpkg.WrapReadWriteCloserToConn(remote, conn)
 	payloadConn := msg.NewConn(workConn, msg.NewReadWriter(workConn, pxy.clientCfg.Transport.WireProtocol))
 	readCh := make(chan *msg.UDPPacket, 1024)
 	sendCh := make(chan msg.Message, 1024)

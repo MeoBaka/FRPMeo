@@ -156,6 +156,27 @@ func (pxy *BaseProxy) wrapWorkConn(conn net.Conn, encKey []byte) (io.ReadWriteCl
 	return rwc, recycleFn, nil
 }
 
+// openRelayStream unwraps a work connection that frps relays from a merged
+// visitor (stcp+sudp, or xtcp+xudp falling back) and reads the tag it starts
+// with, which says whether the rest is tcp or udp.
+//
+// frps ends the visitor's encryption and compression and puts its own on the way
+// here, so the tag travels inside them at both hops. Outside, frps would take it
+// for the first byte of the ciphertext. A P2P tunnel has no one in the middle and
+// carries its tag in front instead.
+func (pxy *BaseProxy) openRelayStream(conn net.Conn) (tag byte, remote io.ReadWriteCloser, recycleFn func(), err error) {
+	remote, recycleFn, err = pxy.wrapWorkConn(conn, pxy.encryptionKey)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	buf := make([]byte, 1)
+	if _, err = io.ReadFull(remote, buf); err != nil {
+		conn.Close()
+		return 0, nil, nil, fmt.Errorf("read stream tag: %w", err)
+	}
+	return buf[0], remote, recycleFn, nil
+}
+
 func (pxy *BaseProxy) SetInWorkConnCallback(cb func(*v1.ProxyBaseConfig, net.Conn, *msg.StartWorkConn) bool) {
 	pxy.inWorkConnCallback = cb
 }
@@ -171,6 +192,19 @@ func (pxy *BaseProxy) InWorkConn(conn net.Conn, m *msg.StartWorkConn) {
 
 // Common handler for tcp work connections.
 func (pxy *BaseProxy) HandleTCPWorkConnection(workConn net.Conn, m *msg.StartWorkConn, encKey []byte) {
+	remote, recycleFn, err := pxy.wrapWorkConn(workConn, encKey)
+	if err != nil {
+		pxy.xl.Errorf("wrap work connection: %v", err)
+		return
+	}
+	pxy.serveTCPWorkConnection(workConn, remote, recycleFn, m)
+}
+
+// serveTCPWorkConnection is HandleTCPWorkConnection for a work connection whose
+// wrapping is already in place: remote is what wrapWorkConn made of workConn.
+func (pxy *BaseProxy) serveTCPWorkConnection(
+	workConn net.Conn, remote io.ReadWriteCloser, recycleFn func(), m *msg.StartWorkConn,
+) {
 	xl := pxy.xl
 	baseCfg := pxy.baseCfg
 
@@ -195,12 +229,6 @@ func (pxy *BaseProxy) HandleTCPWorkConnection(workConn net.Conn, m *msg.StartWor
 			_ = workConn.Close()
 			return
 		}
-	}
-
-	remote, recycleFn, err := pxy.wrapWorkConn(workConn, encKey)
-	if err != nil {
-		xl.Errorf("wrap work connection: %v", err)
-		return
 	}
 
 	// check if we need to send proxy protocol info

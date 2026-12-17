@@ -70,8 +70,8 @@ for Remote Desktop** (RDP uses TCP 3389 + UDP 3389 for smoothness).
 (default 1000ms) is exceeded without punching through (difficult NAT / symmetric /
 CGNAT), it **automatically switches to relay via frps** (like `stcp+sudp`) — for **both TCP and
 UDP**, with no extra visitor to declare. The provider pre-registers the relay path itself; the hole-punch
-work-conn is marked `protocol="nathole"`, while the relay conn shares the exact same
-1-byte-tag framing so the provider handles it with the same handler.
+work-conn is marked `protocol="nathole"`, while the relay conn carries the same 1-byte tag, inside the
+encryption that frps ends on each side.
 
 ```toml
 # Provider side (machine with RDP)
@@ -115,7 +115,7 @@ remotePort = 9000     # public TCP+UDP port on frps
 
 The secret version of `tcp+udp`: it opens no public port and is reached through a **visitor** that
 holds the same `secretKey`. On frps it looks exactly like stcp/sudp (a single secret listener); the TCP/UDP
-splitting lives entirely on the client via a 1-byte tag per stream (outside the encryption layer).
+splitting lives entirely on the client via a 1-byte tag per stream (inside the encryption, which frps ends on each side).
 
 ```toml
 # Provider side

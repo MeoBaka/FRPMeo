@@ -72,13 +72,32 @@ func NewXTCPXUDPProxy(baseProxy *BaseProxy, cfg v1.ProxyConfigurer) Proxy {
 
 func (pxy *XTCPXUDPProxy) InWorkConn(conn net.Conn, startWorkConnMsg *msg.StartWorkConn) {
 	// A hole-punch trigger is tagged Protocol="nathole". Anything else is a
-	// relay-fallback work conn carrying the exact same 1-byte-tagged stream as a
-	// P2P tunnel stream, so it goes straight to the shared stream handler.
+	// work conn relayed for a visitor that fell back from P2P.
 	if startWorkConnMsg.Protocol != msg.StartWorkConnProtocolNatHole {
-		pxy.handleStream(conn, startWorkConnMsg)
+		pxy.handleRelayStream(conn, startWorkConnMsg)
 		return
 	}
 	pxy.runNatHole(conn, startWorkConnMsg)
+}
+
+// handleRelayStream serves a stream that came through frps. frps has counted its
+// traffic and its session, so none of it goes into the P2P metrics.
+func (pxy *XTCPXUDPProxy) handleRelayStream(conn net.Conn, startWorkConnMsg *msg.StartWorkConn) {
+	xl := pxy.xl
+	tag, remote, recycleFn, err := pxy.openRelayStream(conn)
+	if err != nil {
+		xl.Debugf("open xtcpxudp relay stream error: %v", err)
+		return
+	}
+	switch tag {
+	case xtcpxudpStreamTagTCP:
+		pxy.serveTCPWorkConnection(conn, remote, recycleFn, startWorkConnMsg)
+	case xtcpxudpStreamTagUDP:
+		pxy.serveUDPStream(conn, remote, recycleFn, nil)
+	default:
+		xl.Warnf("unknown xtcpxudp stream tag: %d", tag)
+		conn.Close()
+	}
 }
 
 // runNatHole performs the NAT hole-punch handshake and then serves tagged tunnel
@@ -212,9 +231,7 @@ func (pxy *XTCPXUDPProxy) listenByQUIC(listenConn *net.UDPConn, raddr *net.UDPAd
 	c, err := quicListener.Accept(pxy.ctx)
 	if err != nil {
 		xl.Errorf("quic accept connection error: %v", err)
-
 		return
-
 	}
 	if !sameUDPAddr(c.RemoteAddr(), raddr) {
 		xl.Warnf("quic connection from unexpected address %v, expected %v", c.RemoteAddr(), raddr)
@@ -232,8 +249,8 @@ func (pxy *XTCPXUDPProxy) listenByQUIC(listenConn *net.UDPConn, raddr *net.UDPAd
 	}
 }
 
-// handleStream reads the 1-byte routing tag and dispatches the stream to the TCP
-// or UDP local service.
+// handleStream reads the 1-byte routing tag of a P2P tunnel stream and dispatches
+// it to the TCP or UDP local service.
 func (pxy *XTCPXUDPProxy) handleStream(stream net.Conn, startWorkConnMsg *msg.StartWorkConn) {
 	xl := pxy.xl
 	tag := make([]byte, 1)
@@ -250,25 +267,27 @@ func (pxy *XTCPXUDPProxy) handleStream(stream net.Conn, startWorkConnMsg *msg.St
 		defer pxy.metrics.tcpClose(stream)
 		pxy.HandleTCPWorkConnection(stream, startWorkConnMsg, []byte(pxy.cfg.Secretkey))
 	case xtcpxudpStreamTagUDP:
-		pxy.handleUDPWorkConnection(stream)
+		remote, recycleFn, err := pxy.wrapWorkConn(stream, []byte(pxy.cfg.Secretkey))
+		if err != nil {
+			xl.Errorf("wrap xtcpxudp work connection error: %v", err)
+			return
+		}
+		pxy.serveUDPStream(stream, remote, recycleFn, pxy.metrics)
 	default:
 		xl.Warnf("unknown xtcpxudp stream tag: %d", tag[0])
 		stream.Close()
 	}
 }
 
-// handleUDPWorkConnection bridges one tagged UDP stream to the local UDP service
-// (LocalPortUDP, defaulting to LocalPort). It blocks on the read loop until the
-// stream dies, then closes the channels so the forwarder goroutines unwind.
-func (pxy *XTCPXUDPProxy) handleUDPWorkConnection(stream net.Conn) {
+// serveUDPStream bridges one UDP stream, unwrapped as remote, to the local UDP
+// service (LocalPortUDP, defaulting to LocalPort). It blocks on the read loop
+// until the stream dies, then closes the channels so the forwarder goroutines
+// unwind. metrics is nil for a stream frps counts by itself.
+func (pxy *XTCPXUDPProxy) serveUDPStream(
+	stream net.Conn, remote io.ReadWriteCloser, recycleFn func(), metrics *p2pMetrics,
+) {
 	xl := pxy.xl
 
-	remote, recycleFn, err := pxy.wrapWorkConn(stream, []byte(pxy.cfg.Secretkey))
-	if err != nil {
-		xl.Errorf("wrap xtcpxudp work connection error: %v", err)
-		stream.Close()
-		return
-	}
 	if recycleFn != nil {
 		defer recycleFn()
 	}
@@ -324,7 +343,7 @@ func (pxy *XTCPXUDPProxy) handleUDPWorkConnection(stream net.Conn) {
 			xl.Debugf("xtcpxudp read from workConn stopped: %v", errRet)
 			return
 		}
-		pxy.metrics.udpActivity(stream) // a real UDP packet flowed -> session is active
+		metrics.udpActivity(stream) // a real UDP packet flowed -> session is active
 		if errRet := errors.PanicToError(func() {
 			readCh <- &udpMsg
 		}); errRet != nil {
