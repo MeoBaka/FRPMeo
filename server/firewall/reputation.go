@@ -533,8 +533,7 @@ func queryProvider(ipStr string, p ProviderConfig, client *http.Client) (bool, s
 // providerError describes a failed lookup for the log and the dashboard. The
 // request URL is left out: a custom provider may carry its API key in it.
 func providerError(err error) string {
-	var ue *url.Error
-	if errors.As(err, &ue) {
+	if ue, ok := errors.AsType[*url.Error](err); ok {
 		err = ue.Err
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
