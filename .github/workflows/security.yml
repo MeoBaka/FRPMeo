@@ -8,7 +8,7 @@ on:
   pull_request:
 
 jobs:
-  # ── Stage 1: Secrets & Syntax ──────────────────────────────────────────
+  # Stage 1 — safety net (secrets)
   gitleaks:
     name: gitleaks
     runs-on: ubuntu-latest
@@ -20,23 +20,11 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-  go-vet:
-    name: go vet
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version: '1.26'
-          cache: false
-      - name: go vet
-        run: go vet ./...
-
-  # ── Stage 2: Static Analysis ───────────────────────────────────────────
+  # Stage 2 — CVE (changes over time, worth re-checking on every push)
   govulncheck:
     name: govulncheck
     runs-on: ubuntu-latest
-    needs: [gitleaks, go-vet]
+    needs: [gitleaks]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
@@ -50,25 +38,11 @@ jobs:
           go-version-input: '1.26'
           go-package: ./...
 
-  semgrep:
-    name: semgrep
+  # Stage 3 — slow tests (async CI is the right place) + build artifact for trivy
+  build-and-e2e:
+    name: build and e2e
     runs-on: ubuntu-latest
-    needs: [gitleaks, go-vet]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - name: Install semgrep
-        run: pip install semgrep
-      - name: semgrep scan
-        run: semgrep scan --config=auto --lang=go --error ./...
-
-  # ── Stage 3: Build + Test ──────────────────────────────────────────────
-  build-and-test:
-    name: build and test
-    runs-on: ubuntu-latest
-    needs: [govulncheck, semgrep]
+    needs: [govulncheck]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
@@ -77,8 +51,6 @@ jobs:
           cache: false
       - name: make build
         run: make build
-      - name: make test
-        run: make test
       - name: make e2e
         run: make e2e
         continue-on-error: true
@@ -89,22 +61,18 @@ jobs:
           path: bin/
           retention-days: 1
 
-  # ── Stage 4: Binary CVE Scan ───────────────────────────────────────────
+  # Stage 4 — binary CVE scan (CVE changes over time, worth re-checking)
   trivy:
     name: trivy
     runs-on: ubuntu-latest
-    needs: [build-and-test]
+    needs: [build-and-e2e]
     steps:
       - name: download binaries
         uses: actions/download-artifact@v4
         with:
           name: frp-binaries
           path: bin/
-      - name: Install trivy
-        run: |
-          wget -qO- https://github.com/aquasecurity/trivy/releases/latest/download/trivy_Linux-64bit.tar.gz \
-            | tar xz -C /usr/local/bin trivy
-      - name: trivy scan frps
+      - name: trivy scan
         uses: aquasecurity/trivy-action@master
         with:
           scan-type: fs
