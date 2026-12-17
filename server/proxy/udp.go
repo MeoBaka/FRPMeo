@@ -179,7 +179,8 @@ func (pxy *UDPProxy) Run() (remoteAddr string, err error) {
 
 	// read message from workConn, if it returns any error, notify proxy to start a new workConn
 
-	workConnReaderFn := func(payloadConn *msg.Conn) {
+	workConnReaderFn := func(payloadConn *msg.Conn, done chan<- struct{}) {
+		defer close(done)
 		for {
 
 			var (
@@ -199,15 +200,6 @@ func (pxy *UDPProxy) Run() (remoteAddr string, err error) {
 				xl.Warnf("read from workConn for udp error: %v", errRet)
 
 				_ = payloadConn.Close()
-
-				// notify proxy to start a new work connection
-
-				// ignore error here, it means the proxy is closed
-
-				_ = errors.PanicToError(func() {
-					pxy.checkCloseCh <- 1
-				})
-
 				return
 
 			}
@@ -320,15 +312,9 @@ func (pxy *UDPProxy) Run() (remoteAddr string, err error) {
 				// check if proxy is closed
 
 				select {
-
-				case _, ok := <-pxy.checkCloseCh:
-
-					if !ok {
-						return
-					}
-
+				case <-pxy.checkCloseCh:
+					return
 				default:
-
 				}
 
 				continue
@@ -368,23 +354,35 @@ func (pxy *UDPProxy) Run() (remoteAddr string, err error) {
 				rwc = libio.WrapReadWriteCloser(limit.NewReader(rwc, pxy.GetLimiter()), limit.NewWriter(rwc, pxy.GetLimiter()), rwc.Close)
 			}
 
-			pxy.workConn = netpkg.WrapReadWriteCloserToConn(rwc, workConn)
+			conn := netpkg.WrapReadWriteCloserToConn(rwc, workConn)
+			pxy.mu.Lock()
+			if pxy.isClosed {
+				// Close ran while this connection was being fetched and could not
+				// have seen it.
+				pxy.mu.Unlock()
+				conn.Close()
+				return
+			}
+			pxy.workConn = conn
+			pxy.mu.Unlock()
 
 			// Plain UDP payload follows the negotiated wire protocol for message framing.
 
-			payloadConn := msg.NewConn(pxy.workConn, msg.NewReadWriter(pxy.workConn, pxy.wireProtocol))
+			payloadConn := msg.NewConn(conn, msg.NewReadWriter(conn, pxy.wireProtocol))
 
 			ctx, cancel := context.WithCancel(context.Background())
 
-			go workConnReaderFn(payloadConn)
+			done := make(chan struct{})
+			go workConnReaderFn(payloadConn, done)
 
 			go workConnSenderFn(payloadConn, ctx)
 
-			_, ok := <-pxy.checkCloseCh
-
-			cancel()
-
-			if !ok {
+			select {
+			case <-done:
+				// the work connection died, get another one
+				cancel()
+			case <-pxy.checkCloseCh:
+				cancel()
 				return
 			}
 
@@ -454,7 +452,7 @@ func (pxy *UDPProxy) Close() {
 
 		close(pxy.sendCh)
 
+		// Only once: by a second Close the port may belong to another proxy.
+		pxy.rc.UDPPortManager.Release(pxy.realBindPort)
 	}
-
-	pxy.rc.UDPPortManager.Release(pxy.realBindPort)
 }
