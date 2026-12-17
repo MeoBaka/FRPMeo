@@ -14,7 +14,7 @@
 
 package version
 
-var version = "1.10.87.0.72.1.13 [DEV]"
+var version = "1.11.0.0.72.1.13 [DEV]"
 
 func Full() string {
 	return version
