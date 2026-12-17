@@ -102,7 +102,9 @@ func (g *Gate) unlockAndRedirect(req *http.Request, ip netip.Addr, p presented, 
 		return wrongKeyPage(req).decision()
 	}
 	g.unlock(ip)
-	cookie := &http.Cookie{
+	// An http proxy is also served over plain http, where a Secure cookie would
+	// never come back.
+	cookie := &http.Cookie{ //nolint:gosec
 		Name:     g.cookieName,
 		Value:    g.cookieValue(g.now().Add(g.unlockTTL)),
 		Path:     "/",

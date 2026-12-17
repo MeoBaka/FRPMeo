@@ -867,7 +867,7 @@ func TestMatchV2ProxyQueryMatchesSpecFields(t *testing.T) {
 			item: model.V2ProxyResp{Name: "tcp-proxy", Spec: model.V2ProxySpec{
 				Type: "tcp",
 
-				TCP: &model.V2TCPProxySpec{RemotePort: v2TestIntPtr(6000)},
+				TCP: &model.V2TCPProxySpec{RemotePort: new(6000)},
 			}},
 
 			q: "6000",
@@ -881,7 +881,7 @@ func TestMatchV2ProxyQueryMatchesSpecFields(t *testing.T) {
 			item: model.V2ProxyResp{Name: "udp-proxy", Spec: model.V2ProxySpec{
 				Type: "udp",
 
-				UDP: &model.V2UDPProxySpec{RemotePort: v2TestIntPtr(7000)},
+				UDP: &model.V2UDPProxySpec{RemotePort: new(7000)},
 			}},
 
 			q: "7000",
@@ -895,7 +895,7 @@ func TestMatchV2ProxyQueryMatchesSpecFields(t *testing.T) {
 			item: model.V2ProxyResp{Name: "tcp-proxy", Spec: model.V2ProxySpec{
 				Type: "tcp",
 
-				TCP: &model.V2TCPProxySpec{RemotePort: v2TestIntPtr(6000)},
+				TCP: &model.V2TCPProxySpec{RemotePort: new(6000)},
 			}},
 
 			q: ":6000",
@@ -1084,10 +1084,6 @@ func TestLegacyAPIResponsesRemainBare(t *testing.T) {
 	if _, ok := trafficRaw["data"]; ok {
 		t.Fatalf("legacy traffic should not use v2 envelope: %s", resp.Body.String())
 	}
-}
-
-func v2TestIntPtr(value int) *int {
-	return &value
 }
 
 func newV2TestController(t *testing.T) *Controller {

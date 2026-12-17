@@ -183,8 +183,8 @@ func tidy(v any) any {
 func commonConfigKeys() []string {
 	t := reflect.TypeFor[v1.ClientCommonConfig]()
 	keys := make([]string, 0, t.NumField())
-	for i := range t.NumField() {
-		name, _, _ := strings.Cut(t.Field(i).Tag.Get("json"), ",")
+	for field := range t.Fields() {
+		name, _, _ := strings.Cut(field.Tag.Get("json"), ",")
 		if name != "" && name != "-" {
 			keys = append(keys, name)
 		}
