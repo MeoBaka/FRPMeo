@@ -2,6 +2,8 @@ module github.com/fatedier/frp
 
 go 1.26.0
 
+toolchain go1.27.5
+
 require (
 	github.com/Azure/go-ntlmssp v0.1.1
 	github.com/armon/go-socks5 v0.0.0-20160902184237-e75332964ef5
