@@ -26,6 +26,8 @@ jobs:
         run: make build
         working-directory: web/frpc
       - name: Make All
+        env:
+          GOTOOLCHAIN: local
         run: |
           ./package.sh
 
