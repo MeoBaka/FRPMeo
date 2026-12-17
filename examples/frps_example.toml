@@ -12,6 +12,8 @@ bindAddr = "0.0.0.0"
 bindPort = 7000
 
 # UDP port for the KCP protocol (may match bindPort). Omit = disable KCP.
+# Note: KCP clients must dial the specific IP frps answers from, not 0.0.0.0.
+# If frps is multi-homed, set bindAddr to the specific IP, or use QUIC instead.
 # kcpBindPort = 7000
 # UDP port for the QUIC protocol. Omit = disable QUIC.
 # quicBindPort = 7002
