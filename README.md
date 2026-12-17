@@ -9,7 +9,7 @@
 > (tcp, udp, http, https, tcpmux, stcp, sudp, xtcp, plugins, the basic dashboard, general
 > installation…) works exactly like the original — read the documentation at the link above.
 
-**Fork version:** `1.10.86.0.72.1.13 [DEV]` · **Branch:** `meobaka` (fork 1.10, merged with upstream v0.72.1)
+**Fork version:** `1.10.87.0.72.1.13 [DEV]` · **Branch:** `meobaka` (fork 1.10, merged with upstream v0.72.1)
 
 ---
 
