@@ -3,7 +3,7 @@
 // Usage:
 //
 //	go run ./test/benchmark -frps ./bin/frps -frpc ./bin/frpc
-//	go run ./test/benchmark -frps ./bin/frps -frpc ./bin/frpc -size 128 -types tcp,stcp,xtcp
+//	go run ./test/benchmark -frps ./bin/frps -frpc ./bin/frpc -size 128 -types tcp,stcp,xtcp,vnet
 //
 // Flags:
 //
@@ -12,6 +12,10 @@
 //	-size   MB to send per test (default: 64)
 //	-types  comma-separated list of types to test (default: all)
 //	-v      verbose: print frps/frpc output on failure
+//
+// VirtualNet (vnet) case requires CAP_NET_ADMIN or root to create TUN devices.
+// It is skipped automatically on machines without that capability.
+// Run with sudo or in a privileged container to include it.
 
 package main
 
@@ -27,7 +31,9 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
+	"unsafe"
 )
 
 // ── port allocator ────────────────────────────────────────────────────────────
@@ -62,9 +68,11 @@ type sinkResult struct {
 	err      error
 }
 
-func startSink(port int) chan sinkResult {
+func startSink(port int) chan sinkResult { return startSinkOn("127.0.0.1", port) }
+
+func startSinkOn(host string, port int) chan sinkResult {
 	ch := make(chan sinkResult, 1)
-	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	ln, err := net.Listen("tcp", fmt.Sprintf("%s:%d", host, port))
 	if err != nil {
 		ch <- sinkResult{err: err}
 		return ch
@@ -146,13 +154,41 @@ func waitTCP(addr string, timeout time.Duration) error {
 	return fmt.Errorf("timeout waiting for %s", addr)
 }
 
+// ── TUN availability check ────────────────────────────────────────────────────
+
+// checkTUN returns true if this process can create a TUN device.
+// Creating a TUN requires CAP_NET_ADMIN or root; on most VMs this will return
+// false unless the process is privileged.
+func checkTUN() bool {
+	f, err := os.OpenFile("/dev/net/tun", os.O_RDWR, 0)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+
+	// TUNSETIFF ioctl (Linux, little-endian): try to allocate a TUN interface.
+	// Name field is left empty → kernel picks a name.
+	const TUNSETIFF = 0x400454ca
+	const IFF_TUN = 0x0001
+	const IFF_NO_PI = 0x1000
+	type ifreq struct {
+		name  [16]byte
+		flags uint16
+		_     [22]byte
+	}
+	req := ifreq{flags: IFF_TUN | IFF_NO_PI}
+	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), TUNSETIFF, uintptr(unsafe.Pointer(&req)))
+	return errno == 0
+}
+
 // ── benchmark cases ───────────────────────────────────────────────────────────
 
 type benchCase struct {
-	label      string
-	transport  string // tcp | kcp | quic | websocket
-	proxyType  string // tcp | stcp | xtcp
-	needVisitor bool   // stcp / xtcp need a second frpc
+	label         string
+	transport     string // tcp | kcp | quic | websocket
+	proxyType     string // tcp | stcp | xtcp | vnet
+	needVisitor   bool   // stcp / xtcp / vnet need a second frpc
+	needVirtualNet bool  // VirtualNet: needs CAP_NET_ADMIN to create TUN devices
 }
 
 var allCases = []benchCase{
@@ -162,6 +198,7 @@ var allCases = []benchCase{
 	{label: "tcp  (transport=ws)    ", transport: "websocket", proxyType: "tcp"},
 	{label: "stcp (relay, quic)     ", transport: "quic", proxyType: "stcp", needVisitor: true},
 	{label: "xtcp (relay, quic)     ", transport: "quic", proxyType: "xtcp", needVisitor: true},
+	{label: "vnet (xtcp+virtual_net)", transport: "quic", proxyType: "vnet", needVisitor: true, needVirtualNet: true},
 }
 
 // ── single run ────────────────────────────────────────────────────────────────
@@ -173,8 +210,24 @@ type result struct {
 	err      error
 }
 
+// vnet virtual IPs used for the VirtualNet loopback test.
+// Provider and visitor get distinct /32 host addresses on separate "subnets"
+// (100.30.1.x and 100.30.2.x) to avoid routing table conflicts when both
+// TUN interfaces live on the same machine.
+const (
+	vnetProviderIP = "100.30.1.1/32"
+	vnetVisitorIP  = "100.30.2.1/32"
+	vnetDestIP     = "100.30.1.1" // visitor routes traffic here → through tunnel
+)
+
 func runCase(frps, frpc, tmpDir string, sizeMB int, bc benchCase) result {
 	res := result{label: bc.label}
+
+	// VirtualNet requires a TUN device; skip gracefully if unavailable.
+	if bc.needVirtualNet && !checkTUN() {
+		res.err = fmt.Errorf("SKIP — needs CAP_NET_ADMIN (run as root or in a privileged container)")
+		return res
+	}
 
 	bindPort := allocPort()
 	kcpPort := allocPort()
@@ -184,7 +237,14 @@ func runCase(frps, frpc, tmpDir string, sizeMB int, bc benchCase) result {
 	visitorPort := allocPort()
 
 	// ── sink (local backend) ──────────────────────────────────────────────────
-	sinkCh := startSink(sinkPort)
+	// VirtualNet: sink must listen on all interfaces so the provider's TUN
+	// (vnetDestIP) can receive connections routed through the tunnel.
+	var sinkCh chan sinkResult
+	if bc.needVirtualNet {
+		sinkCh = startSinkOn("0.0.0.0", sinkPort)
+	} else {
+		sinkCh = startSink(sinkPort)
+	}
 
 	// ── frps config ───────────────────────────────────────────────────────────
 	serverCfg := fmt.Sprintf(`
@@ -226,6 +286,18 @@ type      = "xtcp"
 secretKey = "benchkey"
 localPort = %d
 `, sinkPort)
+	case "vnet":
+		// VirtualNet: xtcp proxy + virtual_net plugin. The TUN device at
+		// vnetProviderIP handles incoming IP packets; no localPort needed.
+		providerProxy = `
+[[proxies]]
+name      = "bench"
+type      = "xtcp"
+secretKey = "benchkey"
+
+[proxies.plugin]
+type = "virtual_net"
+`
 	}
 
 	// For KCP and QUIC, frpc must connect to the matching protocol port on frps.
@@ -237,13 +309,24 @@ localPort = %d
 		serverPort = quicPort
 	}
 
+	var providerVNetHeader string
+	if bc.needVirtualNet {
+		providerVNetHeader = fmt.Sprintf(`
+[virtualNet]
+address = %q
+
+[featureGates]
+VirtualNet = true
+`, vnetProviderIP)
+	}
+
 	providerCfg := fmt.Sprintf(`
 serverAddr = "127.0.0.1"
 serverPort = %d
 log.level  = "warn"
 [transport]
 protocol = %q
-`, serverPort, bc.transport) + providerProxy
+`, serverPort, bc.transport) + providerVNetHeader + providerProxy
 
 	providerPath, err := writeConfig(tmpDir, fmt.Sprintf("frpc-provider-%d", bindPort), providerCfg)
 	if err != nil {
@@ -275,10 +358,16 @@ protocol = %q
 	// Give frpc provider time to connect to frps and register its proxy.
 	time.Sleep(1 * time.Second)
 
-	// ── optional frpc visitor (stcp / xtcp) ───────────────────────────────────
+	// ── optional frpc visitor (stcp / xtcp / vnet) ───────────────────────────
 	var connectPort int
 	if bc.needVisitor {
-		connectPort = visitorPort
+		if bc.needVirtualNet {
+			// VirtualNet: no local TCP port on visitor; we connect directly to
+			// the provider's TUN IP. connectPort = sinkPort is used below.
+			connectPort = sinkPort
+		} else {
+			connectPort = visitorPort
+		}
 		var visitorConf string
 		switch bc.proxyType {
 		case "stcp":
@@ -300,14 +389,42 @@ secretKey        = "benchkey"
 bindPort         = %d
 fallbackTimeoutMs = 500
 `, visitorPort)
+		case "vnet":
+			// VirtualNet visitor: xtcp visitor + virtual_net plugin.
+			// bindPort = -1: no local TCP port; routing is IP-level via TUN.
+			visitorConf = fmt.Sprintf(`
+[[visitors]]
+name              = "bench-visitor"
+type              = "xtcp"
+serverName        = "bench"
+secretKey         = "benchkey"
+bindPort          = -1
+fallbackTimeoutMs = 500
+
+[visitors.plugin]
+type          = "virtual_net"
+destinationIP = %q
+`, vnetDestIP)
 		}
+
+		var visitorVNetHeader string
+		if bc.needVirtualNet {
+			visitorVNetHeader = fmt.Sprintf(`
+[virtualNet]
+address = %q
+
+[featureGates]
+VirtualNet = true
+`, vnetVisitorIP)
+		}
+
 		visitorCfg := fmt.Sprintf(`
 serverAddr = "127.0.0.1"
 serverPort = %d
 log.level  = "warn"
 [transport]
 protocol = %q
-`, serverPort, bc.transport) + visitorConf
+`, serverPort, bc.transport) + visitorVNetHeader + visitorConf
 
 		visitorPath, err := writeConfig(tmpDir, fmt.Sprintf("frpc-visitor-%d", bindPort), visitorCfg)
 		if err != nil {
@@ -321,10 +438,21 @@ protocol = %q
 		}
 		defer visitorProc.stop()
 
-		// Wait for visitor port to be ready.
-		if err := waitTCP(fmt.Sprintf("127.0.0.1:%d", visitorPort), 15*time.Second); err != nil {
-			res.err = fmt.Errorf("visitor port not ready: %w", err)
-			return res
+		if bc.needVirtualNet {
+			// VirtualNet: wait for the TUN device to come up and the xtcp
+			// tunnel to be established. The sink listens on vnetDestIP
+			// (provider's TUN), so we probe that directly.
+			vnetAddr := fmt.Sprintf("%s:%d", vnetDestIP, sinkPort)
+			if err := waitTCP(vnetAddr, 20*time.Second); err != nil {
+				res.err = fmt.Errorf("vnet TUN not ready: %w", err)
+				return res
+			}
+		} else {
+			// Wait for visitor port to be ready.
+			if err := waitTCP(fmt.Sprintf("127.0.0.1:%d", visitorPort), 15*time.Second); err != nil {
+				res.err = fmt.Errorf("visitor port not ready: %w", err)
+				return res
+			}
 		}
 	} else {
 		connectPort = remotePort
@@ -342,9 +470,18 @@ protocol = %q
 	// but frpc's work-connection pool may not be filled yet. We detect this
 	// with a round-trip handshake: send 0x00, expect 0x01 back from the sink.
 	// A connection reset or read timeout means the pool is not ready yet.
+	//
+	// VirtualNet: connect directly to the provider's TUN IP. Traffic for
+	// vnetDestIP is intercepted by the visitor's TUN and routed through the
+	// xtcp tunnel (on a single machine the kernel may also use a direct route,
+	// but TUN read overhead on the provider side is still measured).
+	connectHost := "127.0.0.1"
+	if bc.needVirtualNet {
+		connectHost = vnetDestIP
+	}
 	var conn net.Conn
 	for attempt := 0; attempt < 20; attempt++ {
-		c, dialErr := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", connectPort), 5*time.Second)
+		c, dialErr := net.DialTimeout("tcp", fmt.Sprintf("%s:%d", connectHost, connectPort), 5*time.Second)
 		if dialErr != nil {
 			res.err = fmt.Errorf("dial: %w", dialErr)
 			return res
@@ -456,8 +593,13 @@ func main() {
 		results = append(results, r)
 
 		if r.err != nil {
-			fmt.Printf("%-38s  %10s  %12s  ERROR: %v\n", bc.label, "-", "-", r.err)
-			if *verbose {
+			errMsg := r.err.Error()
+			prefix := "ERROR"
+			if strings.HasPrefix(errMsg, "SKIP") {
+				prefix = "SKIP "
+			}
+			fmt.Printf("%-38s  %10s  %12s  %s: %v\n", bc.label, "-", "-", prefix, r.err)
+			if *verbose && prefix == "ERROR" {
 				fmt.Println("  (check frps/frpc output in", tmpDir, ")")
 			}
 		} else {
