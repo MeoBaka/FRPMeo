@@ -122,3 +122,32 @@ func TestDeriveAEADControlKeysUsesDistinctDirections(t *testing.T) {
 	}, clientToServerKey)
 	require.NotEqual(t, clientToServerKey, serverToClientKey)
 }
+
+// An http transport closes a connection from another goroutine than the one
+// reading it, so the totals are read while they may still be counted.
+func TestStatsConnCloseWhileReading(t *testing.T) {
+	local, remote := stdnet.Pipe()
+	defer remote.Close()
+
+	var read, written int64
+	conn := WrapStatsConn(local, func(r, w int64) { read, written = r, w })
+
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		_, _ = io.Copy(io.Discard, conn)
+	}()
+	go func() { _, _ = io.ReadFull(remote, make([]byte, 3)) }()
+	_, err := conn.Write([]byte("abc"))
+	require.NoError(t, err)
+	// The second write returns only once the first has been counted.
+	for range 2 {
+		_, err = remote.Write([]byte("hello"))
+		require.NoError(t, err)
+	}
+
+	require.NoError(t, conn.Close())
+	<-readerDone
+	require.GreaterOrEqual(t, read, int64(5))
+	require.Equal(t, int64(3), written)
+}
