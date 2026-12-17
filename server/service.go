@@ -48,6 +48,7 @@ import (
 
 	"github.com/fatedier/frp/pkg/auth"
 	v1 "github.com/fatedier/frp/pkg/config/v1"
+	"github.com/fatedier/frp/pkg/config/v1/validation"
 	modelmetrics "github.com/fatedier/frp/pkg/metrics"
 	"github.com/fatedier/frp/pkg/msg"
 	"github.com/fatedier/frp/pkg/nathole"
@@ -76,10 +77,12 @@ import (
 const (
 	connReadTimeout time.Duration = 10 * time.Second
 
-	connWriteTimeout time.Duration = 5 * time.Second
-
 	vhostReadWriteTimeout time.Duration = 30 * time.Second
 )
+
+// connWriteTimeout bounds every response written before a control session is
+// established. It is a variable so tests can shorten it.
+var connWriteTimeout = 5 * time.Second
 
 var errControlReplaced = errors.New("control was replaced during login")
 
@@ -155,6 +158,9 @@ type Service struct {
 	// web server for dashboard UI and apis
 
 	webServer *httppkg.Server
+	// HTTP vhost resources are started and owned by NewService.
+	httpVhostServer   *http.Server
+	httpVhostListener net.Listener
 
 	sshTunnelGateway *ssh.Gateway
 
@@ -172,7 +178,10 @@ type Service struct {
 
 	// call cancel to stop service
 
-	cancel context.CancelFunc
+	cancel      context.CancelFunc
+	lifecycleMu sync.Mutex
+	closed      bool
+	closeOnce   sync.Once
 }
 
 func NewService(cfg *v1.ServerConfig) (*Service, error) {
@@ -185,25 +194,6 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
 		cfg.Transport.TLS.TrustedCaFile)
 	if err != nil {
 		return nil, err
-	}
-
-	var webServer *httppkg.Server
-
-	if cfg.WebServer.Port > 0 {
-
-		ws, err := httppkg.NewServer(cfg.WebServer)
-		if err != nil {
-			return nil, err
-		}
-
-		webServer = ws
-
-		modelmetrics.EnableMem()
-
-		if cfg.EnablePrometheus {
-			modelmetrics.EnablePrometheus()
-		}
-
 	}
 
 	authRuntime, err := auth.BuildServerAuth(&cfg.Auth)
@@ -220,10 +210,6 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
 		rc: &controller.ResourceController{
 			VisitorManager: visitor.NewManager(),
 
-			TCPPortManager: ports.NewManager("tcp", cfg.ProxyBindAddr, cfg.AllowPorts),
-
-			UDPPortManager: ports.NewManager("udp", cfg.ProxyBindAddr, cfg.AllowPorts),
-
 			SecureKnocks: secure.NewKnockRegistry(),
 		},
 
@@ -233,8 +219,6 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
 
 		auth: authRuntime,
 
-		webServer: webServer,
-
 		tlsConfig: tlsConfig,
 
 		cfg: cfg,
@@ -242,9 +226,12 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
 		ctx: context.Background(),
 	}
 
-	if webServer != nil {
-		webServer.RouteRegister(svr.registerRouteHandlers)
-	}
+	initialized := false
+	defer func() {
+		if !initialized {
+			_ = svr.Close()
+		}
+	}()
 
 	// Native firewall: rules and the reputation provider, managed from the
 	// dashboard and kept in a JSON file next to frps.
@@ -253,21 +240,6 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
 
 	if svr.rc.Firewall, fwErr = firewall.New("frps_firewall.json"); fwErr != nil {
 		return nil, fmt.Errorf("init firewall: %v", fwErr)
-	}
-
-	// The dashboard opens a port of its own, which nothing else guards. Its
-	// decisions go to the firewall's reporter rather than a log line each: an
-	// exposed port is probed all day, and a line per probe is a flood of its
-	// own.
-
-	if webServer != nil {
-		fw := svr.rc.Firewall
-		port := cfg.WebServer.Port
-		webServer.SetConnFilter(func(remoteAddr string) bool {
-			ok, reason := fw.AllowWeb(remoteAddr, port)
-			fw.NoteDecision(firewall.SurfaceWeb, ok, reason, remoteAddr)
-			return ok
-		})
 	}
 
 	// Create tcpmux httpconnect multiplexer.
@@ -285,6 +257,7 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
 
 		svr.rc.TCPMuxHTTPConnectMuxer, err = tcpmux.NewHTTPConnectTCPMuxer(l, cfg.TCPMuxPassthrough, vhostReadWriteTimeout)
 		if err != nil {
+			_ = l.Close()
 			return nil, fmt.Errorf("create vhost tcpMuxer error, %v", err)
 		}
 
@@ -304,10 +277,6 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
 
 	svr.rc.PluginManager = svr.pluginManager
 
-	// Init group controller
-
-	svr.rc.TCPGroupCtl = group.NewTCPGroupCtl(svr.rc.TCPPortManager)
-
 	// Init HTTP group controller
 
 	svr.rc.HTTPGroupCtl = group.NewHTTPGroupController(svr.httpVhostRouter)
@@ -315,12 +284,6 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
 	// Init TCP mux group controller
 
 	svr.rc.TCPMuxGroupCtl = group.NewTCPMuxGroupCtl(svr.rc.TCPMuxHTTPConnectMuxer)
-
-	// Init Minecraft group controller: opens a shared host-routing muxer per
-
-	// public port that clients declare (mc proxy remotePort), no frps config.
-
-	svr.rc.MinecraftGroupCtl = group.NewMinecraftGroupController(cfg.ProxyBindAddr, svr.rc.TCPPortManager, vhostReadWriteTimeout)
 
 	// Init 404 not found page
 
@@ -382,14 +345,14 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
 
 		address := net.JoinHostPort(cfg.BindAddr, strconv.Itoa(cfg.KCPBindPort))
 
-		svr.kcpListener, err = netpkg.ListenKcp(address)
+		listener, err := netpkg.ListenKcp(address)
 		if err != nil {
 			return nil, fmt.Errorf("listen on kcp udp address %s error: %v", address, err)
 		}
 
 		// Guarded like the tcp port: the one other listener clients dial
 		// directly, and not behind the multiplexer.
-		svr.kcpListener = svr.rc.Firewall.GuardControl(svr.kcpListener)
+		svr.kcpListener = svr.rc.Firewall.GuardControl(listener)
 
 		log.Infof("frps kcp listen on udp %s", address)
 
@@ -491,6 +454,8 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
 			}
 
 		}
+		svr.httpVhostServer = server
+		svr.httpVhostListener = l
 
 		go func() {
 			_ = server.Serve(l)
@@ -523,6 +488,7 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
 
 		svr.rc.VhostHTTPSMuxer, err = vhost.NewHTTPSMuxer(l, vhostReadWriteTimeout)
 		if err != nil {
+			_ = l.Close()
 			return nil, fmt.Errorf("create vhost httpsMuxer error, %v", err)
 		}
 
@@ -549,15 +515,73 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
 
 	svr.rc.NatHoleController = nc
 
+	// Create the web server last, so its port is not bound, and assets.Load does
+	// not change global state, when an earlier step fails. The deferred svr.Close
+	// releases everything else.
+	if cfg.WebServer.Port > 0 {
+		ws, err := httppkg.NewServer(cfg.WebServer)
+		if err != nil {
+			return nil, err
+		}
+		svr.webServer = ws
+
+		modelmetrics.EnableMem()
+		if cfg.EnablePrometheus {
+			modelmetrics.EnablePrometheus()
+		}
+	}
+
+	// Start port-manager cleanup workers only after all fallible steps have succeeded.
+	svr.rc.TCPPortManager = ports.NewManager("tcp", cfg.ProxyBindAddr, cfg.AllowPorts)
+	svr.rc.UDPPortManager = ports.NewManager("udp", cfg.ProxyBindAddr, cfg.AllowPorts)
+	svr.rc.TCPGroupCtl = group.NewTCPGroupCtl(svr.rc.TCPPortManager)
+
+	// Init Minecraft group controller: opens a shared host-routing muxer per
+	// public port that clients declare (mc proxy remotePort), no frps config.
+	svr.rc.MinecraftGroupCtl = group.NewMinecraftGroupController(cfg.ProxyBindAddr, svr.rc.TCPPortManager, vhostReadWriteTimeout)
+
+	if svr.webServer != nil {
+		svr.webServer.RouteRegister(svr.registerRouteHandlers)
+	}
+
+	// The dashboard opens a port of its own, which nothing else guards. Its
+	// decisions go to the firewall's reporter rather than a log line each: an
+	// exposed port is probed all day, and a line per probe is a flood of its
+	// own.
+	if svr.webServer != nil {
+		fw := svr.rc.Firewall
+		port := cfg.WebServer.Port
+		svr.webServer.SetConnFilter(func(remoteAddr string) bool {
+			ok, reason := fw.AllowWeb(remoteAddr, port)
+			fw.NoteDecision(firewall.SurfaceWeb, ok, reason, remoteAddr)
+			return ok
+		})
+	}
+
+	initialized = true
 	return svr, nil
 }
 
 func (svr *Service) Run(ctx context.Context) {
 	ctx, cancel := context.WithCancel(ctx)
+	svr.lifecycleMu.Lock()
+	if svr.closed {
+		svr.lifecycleMu.Unlock()
+		cancel()
+		return
+	}
 
 	svr.ctx = ctx
 
 	svr.cancel = cancel
+	svr.lifecycleMu.Unlock()
+	defer svr.Close()
+	if ctx.Err() != nil {
+		return
+	}
+	// Cancellation must unblock the synchronous main listener's Accept.
+	stopClose := context.AfterFunc(ctx, func() { _ = svr.Close() })
+	defer stopClose()
 
 	// run dashboard web server.
 
@@ -596,15 +620,21 @@ func (svr *Service) Run(ctx context.Context) {
 	svr.HandleListener(svr.listener, false)
 
 	<-svr.ctx.Done()
-
-	// service context may not be canceled by svr.Close(), we should call it here to release resources
-
-	if svr.listener != nil {
-		svr.Close()
-	}
 }
 
 func (svr *Service) Close() error {
+	svr.lifecycleMu.Lock()
+	svr.closed = true
+	cancel := svr.cancel
+	svr.lifecycleMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	svr.closeOnce.Do(svr.closeResources)
+	return nil
+}
+
+func (svr *Service) closeResources() {
 	if svr.kcpListener != nil {
 		svr.kcpListener.Close()
 	}
@@ -632,6 +662,11 @@ func (svr *Service) Close() error {
 	if svr.webServer != nil {
 		svr.webServer.Close()
 	}
+	if svr.httpVhostServer != nil {
+		svr.httpVhostServer.Close()
+		// Close even if Serve has not registered its listener yet.
+		svr.httpVhostListener.Close()
+	}
 
 	if svr.sshTunnelGateway != nil {
 		svr.sshTunnelGateway.Close()
@@ -639,22 +674,17 @@ func (svr *Service) Close() error {
 
 	svr.rc.Close()
 
-	svr.muxer.Close()
-
-	svr.ctlManager.Close()
-
-	if svr.cancel != nil {
-		svr.cancel()
+	if svr.muxer != nil {
+		svr.muxer.Close()
 	}
 
-	return nil
+	svr.ctlManager.Close()
 }
 
-func (svr *Service) handleConnection(ctx context.Context, conn net.Conn, internal bool) {
+func (svr *Service) handleConnection(ctx context.Context, conn net.Conn, internal bool, session io.Closer, gate *preLoginGate) {
 	xl := xlog.FromContextSafe(ctx)
 
 	acceptedConn, err := svr.acceptConnection(ctx, conn)
-
 	if err != nil {
 
 		// Anything that reaches the bind port but is not a frp client lands
@@ -710,7 +740,13 @@ func (svr *Service) handleConnection(ctx context.Context, conn net.Conn, interna
 			}
 
 			if err == nil {
-				ctl, err = svr.RegisterControl(controlConn, m, internal, acceptedConn.wireProtocol)
+				ctl, err = svr.RegisterControl(controlConn, m, internal, acceptedConn.wireProtocol, session)
+				if err == nil && gate != nil {
+					// Login succeeded. Mark the session before LoginResp is
+					// written below: the client may open visitor and work
+					// streams as soon as it reads that response.
+					gate.markLoggedIn()
+				}
 			}
 
 		}
@@ -757,9 +793,13 @@ func (svr *Service) handleConnection(ctx context.Context, conn net.Conn, interna
 
 		if err := svr.RegisterWorkConn(acceptedConn.conn, m); err != nil {
 
-			_ = acceptedConn.conn.WriteMsg(&msg.StartWorkConn{
-				Error: util.GenerateResponseErrorString("invalid NewWorkConn", err, lo.FromPtr(svr.cfg.DetailedErrorsToClient)),
-			})
+			if writeErr := writeWithDeadline(conn, connWriteTimeout, func() error {
+				return acceptedConn.conn.WriteMsg(&msg.StartWorkConn{
+					Error: util.GenerateResponseErrorString("invalid NewWorkConn", err, lo.FromPtr(svr.cfg.DetailedErrorsToClient)),
+				})
+			}); writeErr != nil {
+				xl.Warnf("write new work conn error response error: %v", writeErr)
+			}
 
 			conn.Close()
 
@@ -771,11 +811,14 @@ func (svr *Service) handleConnection(ctx context.Context, conn net.Conn, interna
 
 			xl.Warnf("client conn [%s] register visitor conn error: %v", conn.RemoteAddr(), err)
 
-			_ = acceptedConn.conn.WriteMsg(&msg.NewVisitorConnResp{
-				ProxyName: m.ProxyName,
-
-				Error: util.GenerateResponseErrorString("register visitor conn error", err, lo.FromPtr(svr.cfg.DetailedErrorsToClient)),
-			})
+			if writeErr := writeWithDeadline(conn, connWriteTimeout, func() error {
+				return acceptedConn.conn.WriteMsg(&msg.NewVisitorConnResp{
+					ProxyName: m.ProxyName,
+					Error:     util.GenerateResponseErrorString("register visitor conn error", err, lo.FromPtr(svr.cfg.DetailedErrorsToClient)),
+				})
+			}); writeErr != nil {
+				xl.Warnf("write visitor conn error response error: %v", writeErr)
+			}
 
 			conn.Close()
 
@@ -1075,7 +1118,6 @@ func (svr *Service) admitAndServe(c net.Conn, internal bool, release func()) {
 		)
 
 		c, isTLS, custom, err = netpkg.CheckAndEnableTLSServerConnWithTimeout(c, svr.tlsConfig, forceTLS, connReadTimeout)
-
 		if err != nil {
 
 			log.Warnf("client conn [%s] failed the TLS check: %v", originConn.RemoteAddr(), err)
@@ -1121,25 +1163,30 @@ func (svr *Service) admitAndServe(c net.Conn, internal bool, release func()) {
 
 			}
 
-			for {
+			gate := newPreLoginGate(xlog.FromContextSafe(ctx), frpConn.RemoteAddr().String(), func() {
+				_ = session.Close()
+			})
 
+			for {
 				stream, err := session.AcceptStream()
 				if err != nil {
-
 					log.Debugf("accept new mux stream error: %v", err)
-
+					gate.close()
 					session.Close()
 
 					return
 
 				}
 
-				go svr.handleConnection(ctx, stream, internal)
+				if !gate.allowStream() {
+					continue
+				}
+				go svr.handleConnection(ctx, stream, internal, session, gate)
 
 			}
 
 		} else {
-			svr.handleConnection(ctx, frpConn, internal)
+			svr.handleConnection(ctx, frpConn, internal, nil, nil)
 		}
 	}(ctx, c)
 }
@@ -1173,12 +1220,14 @@ func (svr *Service) HandleQUICListener(l *quic.Listener) {
 		// Start a new goroutine to handle connection.
 
 		go func(ctx context.Context, frpConn *quic.Conn) {
+			gate := newPreLoginGate(xlog.FromContextSafe(ctx), frpConn.RemoteAddr().String(), func() {
+				_ = frpConn.CloseWithError(0, "")
+			})
 			for {
-
 				stream, err := frpConn.AcceptStream(context.Background())
 				if err != nil {
-
 					log.Debugf("accept new quic mux stream error: %v", err)
+					gate.close()
 
 					_ = frpConn.CloseWithError(0, "")
 
@@ -1186,7 +1235,12 @@ func (svr *Service) HandleQUICListener(l *quic.Listener) {
 
 				}
 
-				go svr.handleConnection(ctx, netpkg.QuicStreamToNetConn(stream, frpConn), false)
+				if !gate.allowStream() {
+					continue
+				}
+				// The QUIC connection itself bounds the streams, so no yamux
+				// session is passed to handleConnection.
+				go svr.handleConnection(ctx, netpkg.QuicStreamToNetConn(stream, frpConn), false, nil, gate)
 
 			}
 		}(context.Background(), c)
@@ -1202,6 +1256,8 @@ func (svr *Service) RegisterControl(
 	internal bool,
 
 	wireProtocol string,
+
+	session io.Closer,
 ) (*Control, error) {
 	// If client's RunID is empty, it's a new client, we just create a new controller.
 
@@ -1216,6 +1272,9 @@ func (svr *Service) RegisterControl(
 			return nil, err
 		}
 
+	}
+	if err := validation.ValidateRunID(loginMsg.RunID); err != nil {
+		return nil, fmt.Errorf("invalid run id: %w", err)
 	}
 
 	ctx := netpkg.NewContextFromConn(ctlConn)
@@ -1239,9 +1298,7 @@ func (svr *Service) RegisterControl(
 	}
 
 	if err := authVerifier.VerifyLogin(loginMsg); err != nil {
-
 		return nil, err
-
 	}
 
 	ctl, err := NewControl(ctx, &SessionContext{
@@ -1251,6 +1308,7 @@ func (svr *Service) RegisterControl(
 		AuthVerifier:  authVerifier,
 		EncryptionKey: svr.auth.EncryptionKey(),
 		Conn:          ctlConn,
+		Session:       session,
 		LoginMsg:      loginMsg,
 		ServerCfg:     svr.cfg,
 		WireProtocol:  wireProtocol,

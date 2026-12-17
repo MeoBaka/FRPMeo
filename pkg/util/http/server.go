@@ -88,11 +88,6 @@ func NewServer(cfg v1.WebServerConfig) (*Server, error) {
 		addr = ":http"
 	}
 
-	ln, err := net.Listen("tcp", addr)
-	if err != nil {
-		return nil, err
-	}
-
 	router := mux.NewRouter()
 
 	hs := &http.Server{
@@ -122,8 +117,6 @@ func NewServer(cfg v1.WebServerConfig) (*Server, error) {
 	s := &Server{
 		addr: addr,
 
-		ln: ln,
-
 		hs: hs,
 
 		router: router,
@@ -146,6 +139,7 @@ func NewServer(cfg v1.WebServerConfig) (*Server, error) {
 
 	}
 
+	var err error
 	s.guard, err = guard.New(guard.Config{
 		AllowCIDRs: cfg.AllowCIDRs,
 
@@ -154,11 +148,7 @@ func NewServer(cfg v1.WebServerConfig) (*Server, error) {
 		BanSeconds: cfg.LoginBanSeconds,
 	})
 	if err != nil {
-
-		_ = ln.Close()
-
 		return nil, err
-
 	}
 
 	s.auth = netpkg.NewHTTPAuthMiddleware(cfg.User, cfg.Password).SetAuthFailDelay(200 * time.Millisecond)
@@ -172,6 +162,13 @@ func NewServer(cfg v1.WebServerConfig) (*Server, error) {
 	s.auth.SetOnAuthFail(s.guard.ReportLoginFailure)
 
 	s.authMiddleware = s.auth.Middleware
+
+	// Bind only after all fallible preparation so an error cannot leak the listener.
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	s.ln = ln
 
 	return s, nil
 }

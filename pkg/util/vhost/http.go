@@ -210,10 +210,7 @@ func NewHTTPReverseProxy(option HTTPReverseProxyOptions, vhostRouter *Routers) *
 
 				}
 			}
-
-			rw.WriteHeader(http.StatusNotFound)
-
-			_, _ = rw.Write(getNotFoundPageContent())
+			writeNotFound(rw)
 		},
 	}
 	// Upstream dropped the HTTP/1.1 Upgrade handshake in #5436, keeping only
@@ -294,7 +291,7 @@ func (rp *HTTPReverseProxy) CreateConnection(reqRouteInfo *RequestRouteInfo, byE
 
 func checkRouteAuthByRequest(req *http.Request, rc *RouteConfig) bool {
 	if rc == nil {
-		return true
+		return false
 	}
 
 	if rc.Username == "" && rc.Password == "" {
@@ -321,6 +318,10 @@ func checkRouteAuthByRequest(req *http.Request, rc *RouteConfig) bool {
 }
 
 func (rp *HTTPReverseProxy) connectHandler(rw http.ResponseWriter, req *http.Request) {
+	if req.ContentLength > 0 || len(req.TransferEncoding) > 0 {
+		http.Error(rw, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
+		return
+	}
 	hj, ok := rw.(http.Hijacker)
 
 	if !ok {
@@ -331,7 +332,18 @@ func (rp *HTTPReverseProxy) connectHandler(rw http.ResponseWriter, req *http.Req
 
 	}
 
-	client, _, err := hj.Hijack()
+	// Forward only CONNECT headers; the original Body must not be used after Hijack.
+	outreq := req.Clone(req.Context())
+	outreq.Body = nil
+	outreq.GetBody = nil
+	outreq.ContentLength = 0
+	outreq.TransferEncoding = nil
+	outreq.Trailer = nil
+	outreq.Header.Del("Content-Length")
+	outreq.Header.Del("Transfer-Encoding")
+	outreq.Header.Del("Trailer")
+
+	client, buffered, err := hj.Hijack()
 	if err != nil {
 
 		rw.WriteHeader(http.StatusInternalServerError)
@@ -350,10 +362,12 @@ func (rp *HTTPReverseProxy) connectHandler(rw http.ResponseWriter, req *http.Req
 		return
 
 	}
-
-	_ = req.Write(remote)
-
-	go libio.Join(remote, client)
+	if err := outreq.Write(remote); err != nil {
+		_ = remote.Close()
+		_ = client.Close()
+		return
+	}
+	go libio.Join(remote, libio.WrapReadWriteCloser(buffered.Reader, client, client.Close))
 }
 
 func getRequestRouteUser(req *http.Request) string {
@@ -414,6 +428,11 @@ func (rp *HTTPReverseProxy) injectRequestInfoToCtx(req *http.Request) *http.Requ
 	return req.Clone(newctx)
 }
 
+func writeNotFound(rw http.ResponseWriter) {
+	rw.WriteHeader(http.StatusNotFound)
+	_, _ = rw.Write(getNotFoundPageContent())
+}
+
 func (rp *HTTPReverseProxy) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 	newreq := rp.injectRequestInfoToCtx(req)
 
@@ -423,7 +442,15 @@ func (rp *HTTPReverseProxy) ServeHTTP(rw http.ResponseWriter, req *http.Request)
 		return
 	}
 
-	if rc != nil && rc.AllowFn != nil {
+	if rc == nil {
+		// After noRouteHandler: unlock links for secure https proxies arrive
+		// here with a host no http route claims.
+		log.Debugf("no route found for http request [host: %s] path [%s]", req.Host, req.URL.Path)
+		writeNotFound(rw)
+		return
+	}
+
+	if rc.AllowFn != nil {
 		// Handed the request that will be forwarded, so a check can strip what
 		// the backend should not see - a secure proxy's key, for one.
 		if d := rc.AllowFn(newreq); !d.Allowed {

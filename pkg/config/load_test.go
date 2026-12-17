@@ -1025,19 +1025,12 @@ proxies = "this should be a table array"
 
 func TestFindFieldLineInContent(t *testing.T) {
 	content := []byte(`serverAddr = "127.0.0.1"
-
 serverPort = 7000
 
-
-
 [[proxies]]
-
 name = "test"
-
 type = "tcp"
-
 remotePort = 6000
-
 `)
 
 	tests := []struct {

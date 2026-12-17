@@ -212,12 +212,13 @@ func ForwardUserConn(
 
 		udpMsg := NewUDPPacket(buf[:n], nil, remoteAddr)
 
-		select {
-
-		case sendCh <- udpMsg:
-
-		default:
-
+		if err = errors.PanicToError(func() {
+			select {
+			case sendCh <- udpMsg:
+			default:
+			}
+		}); err != nil {
+			return
 		}
 
 	}

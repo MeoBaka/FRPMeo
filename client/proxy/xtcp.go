@@ -29,6 +29,7 @@
 package proxy
 
 import (
+	"fmt"
 	"io"
 	"net"
 	"reflect"
@@ -187,8 +188,7 @@ func (pxy *XTCPProxy) InWorkConn(conn net.Conn, startWorkConnMsg *msg.StartWorkC
 	}
 
 	// default is quic
-
-	pxy.listenByQUIC(listenConn, raddr, startWorkConnMsg)
+	_ = pxy.listenByQUIC(listenConn, raddr, startWorkConnMsg)
 }
 
 func readNatHoleSid(conn net.Conn, wireProtocol string) (*msg.NatHoleSid, error) {
@@ -273,7 +273,7 @@ func (pxy *XTCPProxy) listenByKCP(listenConn *net.UDPConn, raddr *net.UDPAddr, s
 	}
 }
 
-func (pxy *XTCPProxy) listenByQUIC(listenConn *net.UDPConn, _ *net.UDPAddr, startWorkConnMsg *msg.StartWorkConn) {
+func (pxy *XTCPProxy) listenByQUIC(listenConn *net.UDPConn, raddr *net.UDPAddr, startWorkConnMsg *msg.StartWorkConn) error {
 	xl := pxy.xl
 
 	defer listenConn.Close()
@@ -282,8 +282,7 @@ func (pxy *XTCPProxy) listenByQUIC(listenConn *net.UDPConn, _ *net.UDPAddr, star
 	if err != nil {
 
 		xl.Warnf("create tls config error: %v", err)
-
-		return
+		return err
 
 	}
 
@@ -302,8 +301,7 @@ func (pxy *XTCPProxy) listenByQUIC(listenConn *net.UDPConn, _ *net.UDPAddr, star
 	if err != nil {
 
 		xl.Warnf("dial quic error: %v", err)
-
-		return
+		return err
 
 	}
 
@@ -313,8 +311,14 @@ func (pxy *XTCPProxy) listenByQUIC(listenConn *net.UDPConn, _ *net.UDPAddr, star
 	if err != nil {
 
 		xl.Errorf("quic accept connection error: %v", err)
-
-		return
+		return err
+	}
+	if !sameUDPAddr(c.RemoteAddr(), raddr) {
+		remote := c.RemoteAddr()
+		_ = c.CloseWithError(0, "unexpected remote address")
+		err = fmt.Errorf("quic connection from unexpected address %v, expected %v", remote, raddr)
+		xl.Warnf("%v", err)
+		return err
 
 	}
 
@@ -326,8 +330,7 @@ func (pxy *XTCPProxy) listenByQUIC(listenConn *net.UDPConn, _ *net.UDPAddr, star
 			xl.Debugf("quic accept stream error: %v", err)
 
 			_ = c.CloseWithError(0, "")
-
-			return
+			return nil
 
 		}
 
@@ -342,4 +345,18 @@ func (pxy *XTCPProxy) listenByQUIC(listenConn *net.UDPConn, _ *net.UDPAddr, star
 		}()
 
 	}
+}
+
+// sameUDPAddr reports whether remote matches the expected UDP address. The IP
+// addresses are compared in a representation-independent way, so an IPv4
+// address and its IPv4-mapped IPv6 form are treated as equal.
+func sameUDPAddr(remote net.Addr, expected *net.UDPAddr) bool {
+	if expected == nil {
+		return false
+	}
+	remoteUDP, ok := remote.(*net.UDPAddr)
+	if !ok || remoteUDP == nil {
+		return false
+	}
+	return remoteUDP.IP.Equal(expected.IP) && remoteUDP.Port == expected.Port
 }

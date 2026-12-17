@@ -169,9 +169,13 @@ func (pxy *TCPUDPProxy) handleUDPWorkConn(conn net.Conn) {
 
 	payloadRW := msg.NewReadWriter(pxy.workConn, pxy.clientCfg.Transport.WireProtocol)
 
-	pxy.readCh = make(chan *msg.UDPPacket, 1024)
+	// The goroutines below use these locals: the fields belong to whichever work
+	// connection was installed last.
+	readCh := make(chan *msg.UDPPacket, 1024)
+	pxy.readCh = readCh
 
-	pxy.sendCh = make(chan msg.Message, 1024)
+	sendCh := make(chan msg.Message, 1024)
+	pxy.sendCh = sendCh
 
 	pxy.closed = false
 
@@ -241,11 +245,11 @@ func (pxy *TCPUDPProxy) handleUDPWorkConn(conn net.Conn) {
 		}
 	}
 
-	go workConnSenderFn(payloadRW, pxy.sendCh)
+	go workConnSenderFn(payloadRW, sendCh)
 
-	go workConnReaderFn(payloadRW, pxy.readCh)
+	go workConnReaderFn(payloadRW, readCh)
 
-	go heartbeatFn(pxy.sendCh)
+	go heartbeatFn(sendCh)
 
-	udp.Forwarder(pxy.localUDPAddr, pxy.readCh, pxy.sendCh, int(pxy.clientCfg.UDPPacketSize), pxy.cfg.Transport.ProxyProtocolVersion)
+	udp.Forwarder(pxy.localUDPAddr, readCh, sendCh, int(pxy.clientCfg.UDPPacketSize), pxy.cfg.Transport.ProxyProtocolVersion)
 }

@@ -1034,9 +1034,8 @@ func NewProxy(ctx context.Context, options *Options) (pxy Proxy, err error) {
 	xl := xlog.FromContextSafe(ctx).Spawn().AppendPrefix(configurer.GetBaseConfig().Name)
 
 	var limiter *rate.Limiter
-
 	if b := serverSideBandwidth(configurer, options.ServerCfg); b > 0 {
-		limiter = rate.NewLimiter(rate.Limit(float64(b)), int(b))
+		limiter = limit.NewBandwidthLimiter(b)
 	}
 
 	basePxy := BaseProxy{

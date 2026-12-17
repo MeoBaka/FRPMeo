@@ -46,6 +46,7 @@ import (
 	"github.com/fatedier/frp/pkg/config"
 	"github.com/fatedier/frp/pkg/config/source"
 	v1 "github.com/fatedier/frp/pkg/config/v1"
+	"github.com/fatedier/frp/pkg/config/v1/validation"
 	"github.com/fatedier/frp/pkg/msg"
 	"github.com/fatedier/frp/pkg/policy/security"
 	httppkg "github.com/fatedier/frp/pkg/util/http"
@@ -180,10 +181,8 @@ type Service struct {
 	vnetController *vnet.Controller
 
 	cfgMu sync.RWMutex
-
-	// reloadMu serializes reload transactions to keep reloadCommon and applied
-
-	// config in sync across concurrent API operations.
+	// reloadMu serializes config updates with control startup and publication,
+	// keeping reloadCommon and applied config in sync across reloads and reconnects.
 
 	reloadMu sync.Mutex
 
@@ -225,6 +224,9 @@ type Service struct {
 
 	// call cancel to stop service
 	cancel context.CancelCauseFunc
+	// Protect cancel publication and shutdown before the first Run.
+	lifecycleMu sync.Mutex
+	closed      bool
 
 	connectorCreator func(context.Context, *v1.ClientCommonConfig) Connector
 
@@ -323,16 +325,27 @@ func NewService(options ServiceOptions) (*Service, error) {
 
 func (svr *Service) Run(ctx context.Context) error {
 	ctx, cancel := context.WithCancelCause(ctx)
+	svr.lifecycleMu.Lock()
+	if svr.closed {
+		svr.lifecycleMu.Unlock()
+		cancel(nil)
+		return ctx.Err()
+	}
 
 	svr.ctx = xlog.NewContext(ctx, xlog.FromContextSafe(ctx))
 
 	svr.cancel = cancel
 
 	// The visitor manager lives for the whole service lifetime and is rebound to
-
 	// each (re)connected control; this keeps P2P tunnels alive across frps outages.
-
 	svr.vm = visitor.NewManager(svr.ctx, svr.common, svr.vnetController)
+
+	svr.lifecycleMu.Unlock()
+	defer cancel(nil)
+	defer svr.stop()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	// set custom DNSServer
 
@@ -347,8 +360,6 @@ func (svr *Service) Run(ctx context.Context) error {
 		if err := svr.vnetController.Init(); err != nil {
 
 			log.Errorf("init virtual network controller error: %v", err)
-
-			svr.stop()
 
 			return err
 
@@ -388,8 +399,6 @@ func (svr *Service) Run(ctx context.Context) error {
 
 		_ = errors.As(context.Cause(svr.ctx), &cancelCause)
 
-		svr.stop()
-
 		return fmt.Errorf("login to the server failed: %v. With loginFailExit enabled, no additional retries will be attempted", cancelCause.Err)
 
 	}
@@ -398,13 +407,19 @@ func (svr *Service) Run(ctx context.Context) error {
 
 	<-svr.ctx.Done()
 
-	svr.stop()
-
 	return nil
 }
 
 func (svr *Service) keepControllerWorking() {
-	<-svr.ctl.Done()
+	// ctl is swapped under ctlMu in loopLoginUntilSuccess / stop; take a
+	// snapshot before waiting so stop's nil write does not race this read.
+	svr.ctlMu.RLock()
+	ctl := svr.ctl
+	svr.ctlMu.RUnlock()
+	if ctl == nil {
+		return
+	}
+	<-ctl.Done()
 
 	// There is a situation where the login is successful but due to certain reasons,
 
@@ -420,10 +435,11 @@ func (svr *Service) keepControllerWorking() {
 		// login to the server until successful.
 
 		svr.loopLoginUntilSuccess(20*time.Second, false)
-
-		if svr.ctl != nil {
-
-			<-svr.ctl.Done()
+		svr.ctlMu.RLock()
+		ctl := svr.ctl
+		svr.ctlMu.RUnlock()
+		if ctl != nil {
+			<-ctl.Done()
 
 			return false, errors.New("control is closed and try another loop")
 
@@ -518,14 +534,18 @@ func (svr *Service) loopLoginUntilSuccess(maxInterval time.Duration, firstLoginE
 		xl.AddPrefix(xlog.LogPrefix{Name: "runID", Value: svr.runID})
 
 		xl.Infof("login to server success, get run id [%s]", svr.runID)
-
-		svr.cfgMu.RLock()
-
-		proxyCfgs := svr.proxyCfgs
-
-		visitorCfgs := svr.visitorCfgs
-
-		svr.cfgMu.RUnlock()
+		// An update must either precede this snapshot or apply to the published
+		// control. Keep dialing and login outside the reload transaction.
+		//
+		// stop() takes reloadMu after canceling ctx and before it closes svr.vm,
+		// so past this check the visitor manager stays usable until unlock.
+		svr.reloadMu.Lock()
+		defer svr.reloadMu.Unlock()
+		if err := svr.ctx.Err(); err != nil {
+			sessionCtx.Conn.Close()
+			sessionCtx.Connector.Close()
+			return false, err
+		}
 
 		ctl, err := NewControl(svr.ctx, sessionCtx, svr.vm)
 		if err != nil {
@@ -541,6 +561,11 @@ func (svr *Service) loopLoginUntilSuccess(maxInterval time.Duration, firstLoginE
 		}
 
 		ctl.SetInWorkConnCallback(svr.handleWorkConnCb)
+
+		svr.cfgMu.RLock()
+		proxyCfgs := svr.proxyCfgs
+		visitorCfgs := svr.visitorCfgs
+		svr.cfgMu.RUnlock()
 
 		ctl.Run(proxyCfgs, visitorCfgs)
 
@@ -575,6 +600,13 @@ func (svr *Service) loopLoginUntilSuccess(maxInterval time.Duration, firstLoginE
 }
 
 func (svr *Service) UpdateAllConfigurer(proxyCfgs []v1.ProxyConfigurer, visitorCfgs []v1.VisitorConfigurer) error {
+	svr.reloadMu.Lock()
+	defer svr.reloadMu.Unlock()
+	return svr.updateAllConfigurerLocked(proxyCfgs, visitorCfgs)
+}
+
+// Caller must hold reloadMu.
+func (svr *Service) updateAllConfigurerLocked(proxyCfgs []v1.ProxyConfigurer, visitorCfgs []v1.VisitorConfigurer) error {
 	svr.cfgMu.Lock()
 
 	svr.proxyCfgs = proxyCfgs
@@ -590,7 +622,7 @@ func (svr *Service) UpdateAllConfigurer(proxyCfgs []v1.ProxyConfigurer, visitorC
 	svr.ctlMu.RUnlock()
 
 	if ctl != nil {
-		return svr.ctl.UpdateAllConfigurer(proxyCfgs, visitorCfgs)
+		return ctl.UpdateAllConfigurer(proxyCfgs, visitorCfgs)
 	}
 
 	return nil
@@ -640,7 +672,20 @@ func (svr *Service) Close() {
 
 func (svr *Service) GracefulClose(d time.Duration) {
 	svr.gracefulShutdownDuration.Store(int64(d))
-	svr.cancel(nil)
+	svr.lifecycleMu.Lock()
+	if svr.closed {
+		svr.lifecycleMu.Unlock()
+		return
+	}
+	svr.closed = true
+	cancel := svr.cancel
+	svr.lifecycleMu.Unlock()
+	if cancel != nil {
+		// Once Run has claimed startup, it also owns cleanup.
+		cancel(nil)
+	} else {
+		svr.stop()
+	}
 }
 
 func (svr *Service) stop() {
@@ -713,11 +758,15 @@ func (svr *Service) getProxyStatus(name string) (*proxy.WorkingStatus, bool) {
 }
 
 func (svr *Service) getVisitorCfg(name string) (v1.VisitorConfigurer, bool) {
-	if svr.vm == nil {
+	// stop clears vm under ctlMu while the admin API may still be answering.
+	svr.ctlMu.RLock()
+	vm := svr.vm
+	svr.ctlMu.RUnlock()
+	if vm == nil {
 		return nil, false
 	}
 
-	return svr.vm.GetVisitorCfg(name)
+	return vm.GetVisitorCfg(name)
 }
 
 func (svr *Service) StatusExporter() StatusExporter {
@@ -769,10 +818,16 @@ func (svr *Service) reloadConfigFromSourcesLocked() error {
 	proxies = config.CompleteProxyConfigurers(proxies)
 
 	visitors = config.CompleteVisitorConfigurers(visitors)
+	requirements := validation.GetClientConfigRequirements(reloadCommon, proxies, visitors)
+	if svr.vnetController == nil && requirements.VirtualNet {
+		return errors.New(
+			"VirtualNet-dependent configuration requires a VirtualNet runtime enabled at startup; " +
+				"restart frpc after configuring featureGates.VirtualNet and virtualNet.address",
+		)
+	}
 
 	// Atomically replace the entire configuration
-
-	if err := svr.UpdateAllConfigurer(proxies, visitors); err != nil {
+	if err := svr.updateAllConfigurerLocked(proxies, visitors); err != nil {
 		return err
 	}
 

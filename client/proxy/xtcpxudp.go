@@ -283,7 +283,7 @@ func (pxy *XTCPXUDPProxy) listenByKCP(listenConn *net.UDPConn, raddr *net.UDPAdd
 	}
 }
 
-func (pxy *XTCPXUDPProxy) listenByQUIC(listenConn *net.UDPConn, _ *net.UDPAddr, startWorkConnMsg *msg.StartWorkConn) {
+func (pxy *XTCPXUDPProxy) listenByQUIC(listenConn *net.UDPConn, raddr *net.UDPAddr, startWorkConnMsg *msg.StartWorkConn) {
 	xl := pxy.xl
 
 	defer listenConn.Close()
@@ -324,6 +324,11 @@ func (pxy *XTCPXUDPProxy) listenByQUIC(listenConn *net.UDPConn, _ *net.UDPAddr, 
 
 		return
 
+	}
+	if !sameUDPAddr(c.RemoteAddr(), raddr) {
+		xl.Warnf("quic connection from unexpected address %v, expected %v", c.RemoteAddr(), raddr)
+		_ = c.CloseWithError(0, "unexpected remote address")
+		return
 	}
 
 	for {
