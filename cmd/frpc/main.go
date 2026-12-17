@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package main
-
 //go:debug multipathtcp=0
+
+package main
 
 import (
 	"github.com/fatedier/frp/cmd/frpc/sub"
