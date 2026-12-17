@@ -287,8 +287,9 @@ func NewDeterministicClientTLSConfig(secretKey, serverName string) (*tls.Config,
 	expectedY := privKey.PublicKey.Y
 
 	return &tls.Config{
-		ServerName:         serverName,
-		InsecureSkipVerify: true, // CA chain not applicable; we pin the public key below.
+		ServerName:             serverName,
+		InsecureSkipVerify:     true, // CA chain not applicable; we pin the public key below.
+		SessionTicketsDisabled: true, // Prevent session resumption from bypassing VerifyPeerCertificate.
 		VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
 			if len(rawCerts) == 0 {
 				return fmt.Errorf("xtcp quic: no peer certificate presented")

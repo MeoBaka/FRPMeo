@@ -59,11 +59,11 @@ func mcString(buf *bytes.Buffer, s string) {
 // connection, so this is what drives the routing under test.
 func buildMCHandshake(host string) []byte {
 	var payload bytes.Buffer
-	mcVarInt(&payload, 0)                                            // packet ID 0x00
-	mcVarInt(&payload, 765)                                          // protocol version (1.20.4)
-	mcString(&payload, host)                                         // server address → routing key
-	_ = binary.Write(&payload, binary.BigEndian, uint16(25565))      // server port
-	mcVarInt(&payload, 1)                                            // next state: status
+	mcVarInt(&payload, 0)                                       // packet ID 0x00
+	mcVarInt(&payload, 765)                                     // protocol version (1.20.4)
+	mcString(&payload, host)                                    // server address → routing key
+	_ = binary.Write(&payload, binary.BigEndian, uint16(25565)) // server port
+	mcVarInt(&payload, 1)                                       // next state: status
 
 	var pkt bytes.Buffer
 	mcVarInt(&pkt, payload.Len())
@@ -103,7 +103,6 @@ var _ = ginkgo.Describe("[Feature: Minecraft proxies]", func() {
 	// ─────────────────────────── mc (Java Edition) ───────────────────────────
 
 	ginkgo.Describe("mc (Java Edition)", func() {
-
 		// A single mc proxy: connection with the declared hostname reaches the backend.
 		ginkgo.It("routes a connection to the backend by server address", func() {
 			backendPort := f.AllocPort()
@@ -324,7 +323,6 @@ remotePort = %d
 	// the response travels back through frps to the client.
 
 	ginkgo.Describe("pe (Bedrock Edition)", func() {
-
 		// Plain relay: same as the base test in combined_proxy.go, isolated here
 		// for completeness alongside the variants below.
 		for _, variant := range transportVariants {

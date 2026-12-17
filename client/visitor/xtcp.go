@@ -394,13 +394,13 @@ type QUICTunnelSession struct {
 	mu         sync.RWMutex
 
 	clientCfg *v1.ClientCommonConfig
-	secretKey  string
+	secretKey string
 }
 
 func NewQUICTunnelSession(clientCfg *v1.ClientCommonConfig, secretKey string) TunnelSession {
 	return &QUICTunnelSession{
 		clientCfg: clientCfg,
-		secretKey:  secretKey,
+		secretKey: secretKey,
 	}
 }
 
