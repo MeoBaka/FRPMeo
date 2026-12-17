@@ -373,9 +373,7 @@ func (sv *XTCPXUDPVisitor) newUDPPath(conn net.Conn, recycleFn func(), relayed b
 	var wg sync.WaitGroup
 	wg.Go(func() {
 		defer path.close()
-		if err := path.readTo(sv.readCh); err != nil {
-			xl.Debugf("read from workconn for user udp conn error: %v", err)
-		}
+		xl.Debugf("read from workconn for user udp conn error: %v", path.readTo(sv.readCh))
 	})
 	wg.Go(func() {
 		defer path.close()

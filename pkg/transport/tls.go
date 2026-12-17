@@ -15,6 +15,7 @@
 package transport
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/hkdf"
@@ -232,12 +233,9 @@ func deriveP256PrivateKey(secretKey string) (*ecdsa.PrivateKey, error) {
 	d.Mod(d, new(big.Int).Sub(n, big.NewInt(1)))
 	d.Add(d, big.NewInt(1))
 
-	privKey := new(ecdsa.PrivateKey)
-	privKey.Curve = curve
-	privKey.D = d
-	privKey.PublicKey.Curve = curve
-	privKey.PublicKey.X, privKey.PublicKey.Y = curve.ScalarBaseMult(d.Bytes())
-	return privKey, nil
+	dBytes := make([]byte, 32)
+	d.FillBytes(dBytes)
+	return ecdsa.ParseRawPrivateKey(curve, dBytes)
 }
 
 // NewDeterministicServerTLSConfig returns a TLS config for the xtcp QUIC
@@ -283,8 +281,10 @@ func NewDeterministicClientTLSConfig(secretKey, serverName string) (*tls.Config,
 	if err != nil {
 		return nil, fmt.Errorf("derive client tls key: %w", err)
 	}
-	expectedX := privKey.PublicKey.X
-	expectedY := privKey.PublicKey.Y
+	expectedPub, err := privKey.PublicKey.Bytes()
+	if err != nil {
+		return nil, fmt.Errorf("derive client tls key: marshal expected public key: %w", err)
+	}
 
 	return &tls.Config{
 		ServerName:             serverName,
@@ -302,7 +302,8 @@ func NewDeterministicClientTLSConfig(secretKey, serverName string) (*tls.Config,
 			if !ok {
 				return fmt.Errorf("xtcp quic: unexpected peer key type %T", cert.PublicKey)
 			}
-			if peerPub.X.Cmp(expectedX) != 0 || peerPub.Y.Cmp(expectedY) != 0 {
+			peerBytes, err := peerPub.Bytes()
+			if err != nil || !bytes.Equal(peerBytes, expectedPub) {
 				return fmt.Errorf("xtcp quic: peer public key does not match secretKey (possible MITM)")
 			}
 			return nil
