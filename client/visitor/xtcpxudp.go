@@ -18,9 +18,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
+	"net/netip"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	liberrors "github.com/fatedier/golib/errors"
@@ -62,6 +65,8 @@ type XTCPXUDPVisitor struct {
 	udpConn      *net.UDPConn
 	readCh       chan *msg.UDPPacket
 	sendCh       chan *msg.UDPPacket
+	// tunnelOpened tells the UDP side that a tunnel opened since it last looked.
+	tunnelOpened atomic.Bool
 
 	closeOnce sync.Once
 
@@ -72,15 +77,15 @@ func (sv *XTCPXUDPVisitor) Run() (err error) {
 	sv.ctx, sv.cancel = context.WithCancel(sv.ctx)
 
 	if sv.cfg.Protocol == "kcp" {
-		sv.session = NewKCPTunnelSession()
+		sv.session = NewKCPTunnelSession(sv.clientCfg.Transport.KCPWindow, sv.cfg.SecretKey)
 	} else {
-		sv.session = NewQUICTunnelSession(sv.clientCfg)
+		sv.session = NewQUICTunnelSession(sv.clientCfg, sv.cfg.SecretKey)
 	}
 
 	xl := xlog.FromContextSafe(sv.ctx)
 	if sv.cfg.BindPort > 0 {
 		// local TCP listener
-		sv.l, err = net.Listen("tcp", net.JoinHostPort(sv.cfg.BindAddr, strconv.Itoa(sv.cfg.BindPort)))
+		sv.l, err = netpkg.ListenTCP(net.JoinHostPort(sv.cfg.BindAddr, strconv.Itoa(sv.cfg.BindPort)))
 		if err != nil {
 			return
 		}
@@ -196,66 +201,90 @@ func (sv *XTCPXUDPVisitor) handleTCPConn(userConn net.Conn) {
 // to the local TCP service. Used when hole punching fails.
 func (sv *XTCPXUDPVisitor) relayTCPConn(userConn net.Conn) {
 	xl := xlog.FromContextSafe(sv.ctx)
-	visitorConn, err := sv.dialRawVisitorConn(sv.cfg.GetBaseConfig())
+	visitorConn, recycleFn, err := sv.dialRelayStream(sv.cfg.GetBaseConfig(), xtcpxudpStreamTagTCP)
 	if err != nil {
-		xl.Warnf("relay fallback dialRawVisitorConn error: %v", err)
-		return
-	}
-	defer visitorConn.Close()
-
-	// tag as TCP before any encryption wrapping (same framing as a tunnel stream)
-	if _, err := visitorConn.Write([]byte{xtcpxudpStreamTagTCP}); err != nil {
-		xl.Warnf("relay fallback write tcp tag error: %v", err)
-		return
-	}
-	remote, recycleFn, err := wrapVisitorConn(visitorConn, sv.cfg.GetBaseConfig())
-	if err != nil {
-		xl.Warnf("relay fallback wrapVisitorConn error: %v", err)
+		xl.Warnf("relay fallback for tcp error: %v", err)
 		return
 	}
 	defer recycleFn()
 
-	libio.Join(userConn, remote)
+	libio.Join(userConn, visitorConn)
 }
 
 // ---------------- UDP path (tag 0x02) ----------------
 
+// udpDispatcher hands every packet from the local port to the stream its flow is
+// on. There is one stream at a time, except after the tunnel opens while packets
+// already go through frps: then new flows take the tunnel and the others stay on
+// the relay until they are quiet.
 func (sv *XTCPXUDPVisitor) udpDispatcher() {
 	xl := xlog.FromContextSafe(sv.ctx)
 
-	var firstPacket *msg.UDPPacket
+	var current, draining *udpPath
+	defer func() {
+		current.close()
+		draining.close()
+	}()
+	ticker := time.NewTicker(udpDrainInterval)
+	defer ticker.Stop()
+
 	for {
+		var packet *msg.UDPPacket
 		select {
-		case firstPacket = <-sv.sendCh:
-			if firstPacket == nil {
+		case packet = <-sv.sendCh:
+			if packet == nil {
 				return
 			}
-		case <-sv.checkCloseCh:
-			return
-		}
-
-		visitorConn, recycleFn, err := sv.getNewUDPVisitorConn()
-		if err != nil {
-			xl.Warnf("open xtcpxudp udp tunnel connection error: %v", err)
+		case <-ticker.C:
+			current.forgetIdleFlows()
+			if draining != nil && draining.forgetIdleFlows() == 0 {
+				xl.Debugf("xtcpxudp udp relay has no flows left")
+				draining.close()
+				draining = nil
+			}
 			continue
-		}
-
-		func() {
-			defer recycleFn()
-			sv.udpWorker(visitorConn, firstPacket)
-		}()
-
-		select {
 		case <-sv.checkCloseCh:
 			return
-		default:
+		}
+
+		if draining.isClosed() {
+			draining = nil
+		}
+		if current.isClosed() {
+			if current = draining; current != nil {
+				// The tunnel is gone and the relay is still there. Ask for a new hole.
+				draining = nil
+				sv.requestTunnel()
+			}
+		}
+		if current == nil {
+			path, err := sv.openUDPPath()
+			if err != nil {
+				xl.Warnf("open xtcpxudp udp tunnel connection error: %v", err)
+				continue
+			}
+			current = path
+		}
+		if current.relayed && sv.tunnelOpened.Swap(false) {
+			if tunnel, err := sv.openTunnelUDPPath(); err != nil {
+				xl.Debugf("udp stays on the relay: %v", err)
+			} else {
+				xl.Infof("xtcpxudp udp moves from the relay to the tunnel")
+				current, draining = tunnel, current
+			}
+		}
+
+		if draining != nil && draining.hasFlow(packet.RemoteAddr) {
+			draining.send(packet)
+		} else {
+			current.send(packet)
 		}
 	}
 }
 
-func (sv *XTCPXUDPVisitor) getNewUDPVisitorConn() (net.Conn, func(), error) {
-	// Try P2P first, bounded by FallbackTimeoutMs; if the tunnel is not ready,
-	// fall back to the frps relay for this UDP session.
+// openUDPPath opens a stream for UDP, through the tunnel if it is ready within
+// FallbackTimeoutMs and through frps otherwise.
+func (sv *XTCPXUDPVisitor) openUDPPath() (*udpPath, error) {
 	ctx := sv.ctx
 	if sv.cfg.FallbackTimeoutMs > 0 {
 		var cancel context.CancelFunc
@@ -263,117 +292,201 @@ func (sv *XTCPXUDPVisitor) getNewUDPVisitorConn() (net.Conn, func(), error) {
 		defer cancel()
 	}
 	tunnelConn, err := sv.openTunnel(ctx)
-	if err != nil {
-		xl := xlog.FromContextSafe(sv.ctx)
-		xl.Debugf("open tunnel failed (%v), falling back to relay for udp", err)
-		return sv.getRelayUDPVisitorConn()
+	if err == nil {
+		var path *udpPath
+		if path, err = sv.newTunnelUDPPath(tunnelConn); err == nil {
+			return path, nil
+		}
 	}
+	xlog.FromContextSafe(sv.ctx).Debugf("open tunnel failed (%v), falling back to relay for udp", err)
+
+	conn, recycleFn, err := sv.dialRelayStream(sv.cfg.GetBaseConfig(), xtcpxudpStreamTagUDP)
+	if err != nil {
+		return nil, err
+	}
+	return sv.newUDPPath(conn, recycleFn, true), nil
+}
+
+// openTunnelUDPPath opens a stream through the tunnel that is there, without
+// asking for one.
+func (sv *XTCPXUDPVisitor) openTunnelUDPPath() (*udpPath, error) {
+	ctx, cancel := context.WithTimeout(sv.ctx, time.Second)
+	defer cancel()
+	tunnelConn, err := sv.session.OpenConn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return sv.newTunnelUDPPath(tunnelConn)
+}
+
+func (sv *XTCPXUDPVisitor) newTunnelUDPPath(tunnelConn net.Conn) (*udpPath, error) {
 	// tag this stream as UDP before any encryption wrapping
 	if _, err := tunnelConn.Write([]byte{xtcpxudpStreamTagUDP}); err != nil {
 		tunnelConn.Close()
-		return sv.getRelayUDPVisitorConn()
+		return nil, err
 	}
 	rwc, recycleFn, err := wrapVisitorConn(tunnelConn, sv.cfg.GetBaseConfig())
 	if err != nil {
 		tunnelConn.Close()
-		return sv.getRelayUDPVisitorConn()
+		return nil, err
 	}
-	return netpkg.WrapReadWriteCloserToConn(rwc, tunnelConn), recycleFn, nil
+	return sv.newUDPPath(netpkg.WrapReadWriteCloserToConn(rwc, tunnelConn), recycleFn, false), nil
 }
 
-// getRelayUDPVisitorConn opens a UDP-tagged connection to the provider through
-// the frps relay (the stcp+sudp fallback path). The returned conn feeds the same
-// udpWorker as a P2P tunnel stream.
-func (sv *XTCPXUDPVisitor) getRelayUDPVisitorConn() (net.Conn, func(), error) {
-	rawConn, err := sv.dialRawVisitorConn(sv.cfg.GetBaseConfig())
-	if err != nil {
-		return nil, func() {}, err
-	}
-	if _, err := rawConn.Write([]byte{xtcpxudpStreamTagUDP}); err != nil {
-		rawConn.Close()
-		return nil, func() {}, err
-	}
-	rwc, recycleFn, err := wrapVisitorConn(rawConn, sv.cfg.GetBaseConfig())
-	if err != nil {
-		rawConn.Close()
-		return nil, func() {}, err
-	}
-	return netpkg.WrapReadWriteCloserToConn(rwc, rawConn), recycleFn, nil
+const (
+	// udpFlowIdle is how long a flow has to be quiet before it may change streams.
+	// The provider talks to the local service from one socket per flow and stream,
+	// and drops it after the same time (udp.Forwarder). A flow that moved sooner
+	// would reach the service from another port, which a game server takes for
+	// somebody else.
+	udpFlowIdle      = 30 * time.Second
+	udpDrainInterval = 5 * time.Second
+)
+
+// udpPath is an open stream to the provider's UDP service. The methods the
+// dispatcher calls on a path it may not have accept nil.
+type udpPath struct {
+	conn    *msg.Conn
+	relayed bool
+
+	sendCh    chan *msg.UDPPacket
+	closed    chan struct{}
+	closeOnce sync.Once
+
+	// flows holds when each user address last sent or received a packet. Only a
+	// relayed path can be left for another one, so only that keeps track.
+	mu    sync.Mutex
+	flows map[netip.AddrPort]time.Time
 }
 
-func (sv *XTCPXUDPVisitor) udpWorker(workConn net.Conn, firstPacket *msg.UDPPacket) {
+func (sv *XTCPXUDPVisitor) newUDPPath(conn net.Conn, recycleFn func(), relayed bool) *udpPath {
 	xl := xlog.FromContextSafe(sv.ctx)
-	xl.Debugf("starting xtcpxudp udp proxy worker")
-	payloadConn := msg.NewConn(workConn, msg.NewReadWriter(workConn, sv.clientCfg.Transport.WireProtocol))
-
-	wg := &sync.WaitGroup{}
-	wg.Add(2)
-	closeCh := make(chan struct{})
-
-	workConnReaderFn := func(payloadConn *msg.Conn) {
-		defer func() {
-			payloadConn.Close()
-			close(closeCh)
-			wg.Done()
-		}()
-
-		for {
-			var (
-				rawMsg msg.Message
-				errRet error
-			)
-			_ = payloadConn.SetReadDeadline(time.Now().Add(60 * time.Second))
-			if rawMsg, errRet = payloadConn.ReadMsg(); errRet != nil {
-				xl.Warnf("read from workconn for user udp conn error: %v", errRet)
-				return
-			}
-			_ = payloadConn.SetReadDeadline(time.Time{})
-			switch m := rawMsg.(type) {
-			case *msg.Ping:
-				continue
-			case *msg.UDPPacket:
-				if errRet := liberrors.PanicToError(func() {
-					sv.readCh <- m
-				}); errRet != nil {
-					xl.Infof("reader goroutine for udp work connection closed")
-					return
-				}
-			}
-		}
+	xl.Debugf("starting xtcpxudp udp proxy worker, relayed: %t", relayed)
+	path := &udpPath{
+		conn:    msg.NewConn(conn, msg.NewReadWriter(conn, sv.clientCfg.Transport.WireProtocol)),
+		relayed: relayed,
+		sendCh:  make(chan *msg.UDPPacket, 1024),
+		closed:  make(chan struct{}),
+		flows:   make(map[netip.AddrPort]time.Time),
 	}
 
-	workConnSenderFn := func(payloadConn *msg.Conn) {
-		defer func() {
-			payloadConn.Close()
-			wg.Done()
-		}()
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		defer path.close()
+		xl.Debugf("read from workconn for user udp conn error: %v", path.readTo(sv.readCh))
+	})
+	wg.Go(func() {
+		defer path.close()
+		path.writeLoop()
+	})
+	go func() {
+		wg.Wait()
+		recycleFn()
+		xl.Infof("xtcpxudp udp worker is closed")
+	}()
+	return path
+}
 
-		var errRet error
-		if firstPacket != nil {
-			if errRet = payloadConn.WriteMsg(firstPacket); errRet != nil {
-				return
-			}
+func (p *udpPath) readTo(readCh chan<- *msg.UDPPacket) error {
+	for {
+		_ = p.conn.SetReadDeadline(time.Now().Add(60 * time.Second))
+		rawMsg, err := p.conn.ReadMsg()
+		if err != nil {
+			return err
 		}
-		for {
-			select {
-			case udpMsg, ok := <-sv.sendCh:
-				if !ok {
-					return
-				}
-				if errRet = payloadConn.WriteMsg(udpMsg); errRet != nil {
-					return
-				}
-			case <-closeCh:
-				return
-			}
+		packet, ok := rawMsg.(*msg.UDPPacket)
+		if !ok {
+			continue // a ping that keeps the stream alive
+		}
+		p.touch(packet.RemoteAddr)
+		if err := liberrors.PanicToError(func() {
+			readCh <- packet
+		}); err != nil {
+			return err
 		}
 	}
+}
 
-	go workConnReaderFn(payloadConn)
-	go workConnSenderFn(payloadConn)
+func (p *udpPath) writeLoop() {
+	for {
+		select {
+		case packet := <-p.sendCh:
+			if err := p.conn.WriteMsg(packet); err != nil {
+				return
+			}
+		case <-p.closed:
+			return
+		}
+	}
+}
 
-	wg.Wait()
-	xl.Infof("xtcpxudp udp worker is closed")
+// send queues a packet and drops it when the stream cannot keep up, so that one
+// stream does not hold up the other.
+func (p *udpPath) send(packet *msg.UDPPacket) {
+	p.touch(packet.RemoteAddr)
+	select {
+	case p.sendCh <- packet:
+	default:
+	}
+}
+
+func (p *udpPath) close() {
+	if p == nil {
+		return
+	}
+	p.closeOnce.Do(func() {
+		close(p.closed)
+		p.conn.Close()
+	})
+}
+
+func (p *udpPath) isClosed() bool {
+	if p == nil {
+		return true
+	}
+	select {
+	case <-p.closed:
+		return true
+	default:
+		return false
+	}
+}
+
+func udpFlowKey(addr *net.UDPAddr) netip.AddrPort {
+	key := addr.AddrPort()
+	return netip.AddrPortFrom(key.Addr().Unmap().WithZone(""), key.Port())
+}
+
+func (p *udpPath) touch(addr *net.UDPAddr) {
+	if !p.relayed || addr == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.flows[udpFlowKey(addr)] = time.Now()
+}
+
+func (p *udpPath) hasFlow(addr *net.UDPAddr) bool {
+	if addr == nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	last, ok := p.flows[udpFlowKey(addr)]
+	return ok && time.Since(last) < udpFlowIdle
+}
+
+// forgetIdleFlows returns how many flows are left.
+func (p *udpPath) forgetIdleFlows() int {
+	if p == nil {
+		return 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	maps.DeleteFunc(p.flows, func(_ netip.AddrPort, last time.Time) bool {
+		return time.Since(last) >= udpFlowIdle
+	})
+	return len(p.flows)
 }
 
 // ---------------- shared hole-punch / tunnel session (mirrors xtcp/xudp) ----------------
@@ -457,12 +570,16 @@ func (sv *XTCPXUDPVisitor) getTunnelConn(ctx context.Context) (net.Conn, error) 
 		return conn, nil
 	}
 	sv.session.Close()
+	sv.requestTunnel()
+	return nil, err
+}
 
+// requestTunnel starts punching a hole unless that is already going on.
+func (sv *XTCPXUDPVisitor) requestTunnel() {
 	select {
 	case sv.startTunnelCh <- struct{}{}:
 	default:
 	}
-	return nil, err
 }
 
 func (sv *XTCPXUDPVisitor) makeNatHole() {
@@ -528,4 +645,5 @@ func (sv *XTCPXUDPVisitor) makeNatHole() {
 		xl.Warnf("init tunnel session error: %v", err)
 		return
 	}
+	sv.tunnelOpened.Store(true)
 }

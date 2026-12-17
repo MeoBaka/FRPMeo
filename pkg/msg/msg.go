@@ -1,27 +1,15 @@
 // Copyright 2016 fatedier, fatedier@gmail.com
-
 //
-
 // Licensed under the Apache License, Version 2.0 (the "License");
-
 // you may not use this file except in compliance with the License.
-
 // You may obtain a copy of the License at
-
 //
-
 //     http://www.apache.org/licenses/LICENSE-2.0
-
 //
-
 // Unless required by applicable law or agreed to in writing, software
-
 // distributed under the License is distributed on an "AS IS" BASIS,
-
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-
 // See the License for the specific language governing permissions and
-
 // limitations under the License.
 
 package msg
@@ -32,205 +20,187 @@ import (
 )
 
 const (
-	TypeLogin byte = 'o'
-
-	TypeLoginResp byte = '1'
-
-	TypeNewProxy byte = 'p'
-
-	TypeNewProxyResp byte = '2'
-
-	TypeCloseProxy byte = 'c'
-
-	TypeNewWorkConn byte = 'w'
-
-	TypeReqWorkConn byte = 'r'
-
-	TypeStartWorkConn byte = 's'
-
-	TypeNewVisitorConn byte = 'v'
-
+	TypeLogin              byte = 'o'
+	TypeLoginResp          byte = '1'
+	TypeNewProxy           byte = 'p'
+	TypeNewProxyResp       byte = '2'
+	TypeCloseProxy         byte = 'c'
+	TypeNewWorkConn        byte = 'w'
+	TypeReqWorkConn        byte = 'r'
+	TypeStartWorkConn      byte = 's'
+	TypeNewVisitorConn     byte = 'v'
 	TypeNewVisitorConnResp byte = '3'
-
-	TypePing byte = 'h'
-
-	TypePong byte = '4'
-
-	TypeUDPPacket byte = 'u'
-
-	TypeNatHoleVisitor byte = 'i'
-
-	TypeNatHoleClient byte = 'n'
-
-	TypeNatHoleResp byte = 'm'
-
-	TypeNatHoleSid byte = '5'
-
-	TypeNatHoleReport byte = '6'
-
-	TypeProxyMetrics byte = '7'
+	TypePing               byte = 'h'
+	TypePong               byte = '4'
+	TypeUDPPacket          byte = 'u'
+	TypeNatHoleVisitor     byte = 'i'
+	TypeNatHoleClient      byte = 'n'
+	TypeNatHoleResp        byte = 'm'
+	TypeNatHoleSid         byte = '5'
+	TypeNatHoleReport      byte = '6'
+	TypeProxyMetrics       byte = '7'
 )
 
 var msgTypeMap = map[byte]any{
-	TypeLogin: Login{},
-
-	TypeLoginResp: LoginResp{},
-
-	TypeNewProxy: NewProxy{},
-
-	TypeNewProxyResp: NewProxyResp{},
-
-	TypeCloseProxy: CloseProxy{},
-
-	TypeNewWorkConn: NewWorkConn{},
-
-	TypeReqWorkConn: ReqWorkConn{},
-
-	TypeStartWorkConn: StartWorkConn{},
-
-	TypeNewVisitorConn: NewVisitorConn{},
-
+	TypeLogin:              Login{},
+	TypeLoginResp:          LoginResp{},
+	TypeNewProxy:           NewProxy{},
+	TypeNewProxyResp:       NewProxyResp{},
+	TypeCloseProxy:         CloseProxy{},
+	TypeNewWorkConn:        NewWorkConn{},
+	TypeReqWorkConn:        ReqWorkConn{},
+	TypeStartWorkConn:      StartWorkConn{},
+	TypeNewVisitorConn:     NewVisitorConn{},
 	TypeNewVisitorConnResp: NewVisitorConnResp{},
-
-	TypePing: Ping{},
-
-	TypePong: Pong{},
-
-	TypeUDPPacket: UDPPacket{},
-
-	TypeNatHoleVisitor: NatHoleVisitor{},
-
-	TypeNatHoleClient: NatHoleClient{},
-
-	TypeNatHoleResp: NatHoleResp{},
-
-	TypeNatHoleSid: NatHoleSid{},
-
-	TypeNatHoleReport: NatHoleReport{},
-
-	TypeProxyMetrics: ProxyMetrics{},
+	TypePing:               Ping{},
+	TypePong:               Pong{},
+	TypeUDPPacket:          UDPPacket{},
+	TypeNatHoleVisitor:     NatHoleVisitor{},
+	TypeNatHoleClient:      NatHoleClient{},
+	TypeNatHoleResp:        NatHoleResp{},
+	TypeNatHoleSid:         NatHoleSid{},
+	TypeNatHoleReport:      NatHoleReport{},
+	TypeProxyMetrics:       ProxyMetrics{},
 }
 
 var TypeNameNatHoleResp = reflect.TypeFor[NatHoleResp]().Name()
 
 type ClientSpec struct {
 	// Due to the support of VirtualClient, frps needs to know the client type in order to
-
 	// differentiate the processing logic.
-
 	// Optional values: ssh-tunnel
-
 	Type string `json:"type,omitempty"`
-
 	// If the value is true, the client will not require authentication.
-
 	AlwaysAuthPass bool `json:"always_auth_pass,omitempty"`
 }
 
 // When frpc start, client send this message to login to server.
-
 type Login struct {
-	Version string `json:"version,omitempty"`
-
-	Hostname string `json:"hostname,omitempty"`
-
-	Os string `json:"os,omitempty"`
-
-	Arch string `json:"arch,omitempty"`
-
-	User string `json:"user,omitempty"`
-
-	PrivilegeKey string `json:"privilege_key,omitempty"`
-
-	Timestamp int64 `json:"timestamp,omitempty"`
-
-	RunID string `json:"run_id,omitempty"`
-
-	ClientID string `json:"client_id,omitempty"`
-
-	Metas map[string]string `json:"metas,omitempty"`
+	Version      string            `json:"version,omitempty"`
+	Hostname     string            `json:"hostname,omitempty"`
+	Os           string            `json:"os,omitempty"`
+	Arch         string            `json:"arch,omitempty"`
+	User         string            `json:"user,omitempty"`
+	PrivilegeKey string            `json:"privilege_key,omitempty"`
+	Timestamp    int64             `json:"timestamp,omitempty"`
+	RunID        string            `json:"run_id,omitempty"`
+	ClientID     string            `json:"client_id,omitempty"`
+	Metas        map[string]string `json:"metas,omitempty"`
 
 	// Currently only effective for VirtualClient.
-
 	ClientSpec ClientSpec `json:"client_spec,omitempty"`
 
 	// Some global configures.
-
 	PoolCount int `json:"pool_count,omitempty"`
 }
 
 type LoginResp struct {
 	Version string `json:"version,omitempty"`
+	RunID   string `json:"run_id,omitempty"`
+	Error   string `json:"error,omitempty"`
 
-	RunID string `json:"run_id,omitempty"`
+	// Features lists what this frps understands beyond the base protocol, so
+	// a client can refuse to rely on something the server would silently
+	// ignore. See FeatureSecureProxy.
+	Features []string `json:"features,omitempty"`
+}
 
-	Error string `json:"error,omitempty"`
+// FeatureSecureProxy is advertised by an frps that enforces NewProxy.Secure.
+// An older frps drops the field without a word and would expose the proxy with
+// no lock on it, so frpc does not send a secure proxy to a server without it.
+const FeatureSecureProxy = "secure-proxy"
+
+// FeatureSecureMethods is advertised by an frps that understands the ways of
+// presenting a secure key added after the first version - basic, header, form,
+// json and bearer. An frps with only FeatureSecureProxy refuses those as
+// unknown, so frpc stops such a proxy itself and says why.
+const FeatureSecureMethods = "secure-methods"
+
+// FeatureSecureCredentials is advertised by an frps that takes more than one
+// title/key pair for a secure proxy. An older one ignores
+// ProxySecure.Credentials, which locks out everyone but the first login - not
+// unsafe, but not what was asked for, so frpc says so instead.
+const FeatureSecureCredentials = "secure-credentials" // #nosec G101 - a feature name, not a credential
+
+// ProxySecure is the wire form of a proxy's secure access settings: a visitor
+// has to present "<title>: <key>" before frps forwards anything.
+type ProxySecure struct {
+	Title string `json:"title,omitempty"`
+
+	Key string `json:"key,omitempty"`
+
+	// Credentials are the title/key pairs after the first. See
+	// FeatureSecureCredentials.
+	Credentials []ProxySecureCredential `json:"credentials,omitempty"`
+
+	Methods []string `json:"methods,omitempty"`
+
+	UnlockSeconds int `json:"unlock_seconds,omitempty"`
+
+	AllowIPs []string `json:"allow_ips,omitempty"`
+
+	TrustedIPs []string `json:"trusted_ips,omitempty"`
+
+	MaxFailures int `json:"max_failures,omitempty"`
+
+	MaxAttemptsPerMinute int `json:"max_attempts_per_minute,omitempty"`
+
+	BanSeconds int `json:"ban_seconds,omitempty"`
+}
+
+// ProxySecureCredential is one more title/key pair of a secure proxy.
+type ProxySecureCredential struct {
+	Title string `json:"title,omitempty"`
+
+	Key string `json:"key,omitempty"`
 }
 
 // When frpc login success, send this message to frps for running a new proxy.
-
 type NewProxy struct {
-	ProxyName string `json:"proxy_name,omitempty"`
-
-	ProxyType string `json:"proxy_type,omitempty"`
-
-	UseEncryption bool `json:"use_encryption,omitempty"`
-
-	UseCompression bool `json:"use_compression,omitempty"`
-
-	BandwidthLimit string `json:"bandwidth_limit,omitempty"`
-
-	BandwidthLimitMode string `json:"bandwidth_limit_mode,omitempty"`
-
-	Group string `json:"group,omitempty"`
-
-	GroupKey string `json:"group_key,omitempty"`
-
-	Metas map[string]string `json:"metas,omitempty"`
-
-	Annotations map[string]string `json:"annotations,omitempty"`
+	ProxyName          string            `json:"proxy_name,omitempty"`
+	ProxyType          string            `json:"proxy_type,omitempty"`
+	UseEncryption      bool              `json:"use_encryption,omitempty"`
+	UseCompression     bool              `json:"use_compression,omitempty"`
+	BandwidthLimit     string            `json:"bandwidth_limit,omitempty"`
+	BandwidthLimitMode string            `json:"bandwidth_limit_mode,omitempty"`
+	Group              string            `json:"group,omitempty"`
+	GroupKey           string            `json:"group_key,omitempty"`
+	Metas              map[string]string `json:"metas,omitempty"`
+	Annotations        map[string]string `json:"annotations,omitempty"`
 
 	// tcp and udp only
-
 	RemotePort int `json:"remote_port,omitempty"`
 
 	// http and https only
-
-	CustomDomains []string `json:"custom_domains,omitempty"`
-
-	SubDomain string `json:"subdomain,omitempty"`
-
-	Locations []string `json:"locations,omitempty"`
-
-	HTTPUser string `json:"http_user,omitempty"`
-
-	HTTPPwd string `json:"http_pwd,omitempty"`
-
-	HostHeaderRewrite string `json:"host_header_rewrite,omitempty"`
-
-	Headers map[string]string `json:"headers,omitempty"`
-
-	ResponseHeaders map[string]string `json:"response_headers,omitempty"`
-
-	RouteByHTTPUser string `json:"route_by_http_user,omitempty"`
+	CustomDomains     []string          `json:"custom_domains,omitempty"`
+	SubDomain         string            `json:"subdomain,omitempty"`
+	Locations         []string          `json:"locations,omitempty"`
+	HTTPUser          string            `json:"http_user,omitempty"`
+	HTTPPwd           string            `json:"http_pwd,omitempty"`
+	HostHeaderRewrite string            `json:"host_header_rewrite,omitempty"`
+	Headers           map[string]string `json:"headers,omitempty"`
+	ResponseHeaders   map[string]string `json:"response_headers,omitempty"`
+	RouteByHTTPUser   string            `json:"route_by_http_user,omitempty"`
 
 	// stcp, sudp, xtcp
-
-	Sk string `json:"sk,omitempty"`
-
+	Sk         string   `json:"sk,omitempty"`
 	AllowUsers []string `json:"allow_users,omitempty"`
 
 	// tcpmux
-
 	Multiplexer string `json:"multiplexer,omitempty"`
+
+	// every public type; nil when secure access is off
+	Secure *ProxySecure `json:"secure,omitempty"`
 }
 
 type NewProxyResp struct {
-	ProxyName string `json:"proxy_name,omitempty"`
-
+	ProxyName  string `json:"proxy_name,omitempty"`
 	RemoteAddr string `json:"remote_addr,omitempty"`
+	Error      string `json:"error,omitempty"`
 
-	Error string `json:"error,omitempty"`
+	// SecureApplied confirms frps is enforcing NewProxy.Secure. frpc closes a
+	// secure proxy whose response lacks it rather than leave it open unlocked.
+	SecureApplied bool `json:"secure_applied,omitempty"`
 }
 
 type CloseProxy struct {
@@ -238,84 +208,56 @@ type CloseProxy struct {
 }
 
 type NewWorkConn struct {
-	RunID string `json:"run_id,omitempty"`
-
+	RunID        string `json:"run_id,omitempty"`
 	PrivilegeKey string `json:"privilege_key,omitempty"`
-
-	Timestamp int64 `json:"timestamp,omitempty"`
+	Timestamp    int64  `json:"timestamp,omitempty"`
 }
 
 type ReqWorkConn struct{}
 
 type StartWorkConn struct {
 	ProxyName string `json:"proxy_name,omitempty"`
-
-	SrcAddr string `json:"src_addr,omitempty"`
-
-	DstAddr string `json:"dst_addr,omitempty"`
-
-	SrcPort uint16 `json:"src_port,omitempty"`
-
-	DstPort uint16 `json:"dst_port,omitempty"`
-
-	Error string `json:"error,omitempty"`
-
+	SrcAddr   string `json:"src_addr,omitempty"`
+	DstAddr   string `json:"dst_addr,omitempty"`
+	SrcPort   uint16 `json:"src_port,omitempty"`
+	DstPort   uint16 `json:"dst_port,omitempty"`
+	Error     string `json:"error,omitempty"`
 	// Protocol hints how the client should route this work connection.
-
 	// Empty means TCP-style relay (default, backward compatible). Merged proxy
-
 	// types like "tcp+udp" set it to "udp" so the client can pick the correct handler.
-
 	Protocol string `json:"protocol,omitempty"`
 }
 
 // StartWorkConn.Protocol values used by merged/P2P proxy types to route a work
-
 // connection on the client side.
-
 const (
-
 	// StartWorkConnProtocolUDP marks the single UDP relay work connection of a
-
 	// tcp+udp proxy (TCP work conns keep the empty default).
-
 	StartWorkConnProtocolUDP = "udp"
-
 	// StartWorkConnProtocolNatHole marks an xtcp+xudp work connection that
-
 	// carries a NAT-hole signaling trigger (a NatHoleSid) instead of relay
-
 	// payload. Relay-fallback work conns keep the empty default and are handled
-
 	// exactly like an stcp+sudp relay stream.
-
 	StartWorkConnProtocolNatHole = "nathole"
 )
 
 type NewVisitorConn struct {
-	RunID string `json:"run_id,omitempty"`
-
-	ProxyName string `json:"proxy_name,omitempty"`
-
-	SignKey string `json:"sign_key,omitempty"`
-
-	Timestamp int64 `json:"timestamp,omitempty"`
-
-	UseEncryption bool `json:"use_encryption,omitempty"`
-
-	UseCompression bool `json:"use_compression,omitempty"`
+	RunID          string `json:"run_id,omitempty"`
+	ProxyName      string `json:"proxy_name,omitempty"`
+	SignKey        string `json:"sign_key,omitempty"`
+	Timestamp      int64  `json:"timestamp,omitempty"`
+	UseEncryption  bool   `json:"use_encryption,omitempty"`
+	UseCompression bool   `json:"use_compression,omitempty"`
 }
 
 type NewVisitorConnResp struct {
 	ProxyName string `json:"proxy_name,omitempty"`
-
-	Error string `json:"error,omitempty"`
+	Error     string `json:"error,omitempty"`
 }
 
 type Ping struct {
 	PrivilegeKey string `json:"privilege_key,omitempty"`
-
-	Timestamp int64 `json:"timestamp,omitempty"`
+	Timestamp    int64  `json:"timestamp,omitempty"`
 }
 
 type Pong struct {
@@ -323,117 +265,77 @@ type Pong struct {
 }
 
 type UDPPacket struct {
-	Content []byte `json:"c,omitempty"`
-
-	LocalAddr *net.UDPAddr `json:"l,omitempty"`
-
+	Content    []byte       `json:"c,omitempty"`
+	LocalAddr  *net.UDPAddr `json:"l,omitempty"`
 	RemoteAddr *net.UDPAddr `json:"r,omitempty"`
 }
 
 type NatHoleVisitor struct {
-	TransactionID string `json:"transaction_id,omitempty"`
-
-	ProxyName string `json:"proxy_name,omitempty"`
-
-	PreCheck bool `json:"pre_check,omitempty"`
-
-	Protocol string `json:"protocol,omitempty"`
-
-	SignKey string `json:"sign_key,omitempty"`
-
-	Timestamp int64 `json:"timestamp,omitempty"`
-
-	MappedAddrs []string `json:"mapped_addrs,omitempty"`
-
+	TransactionID string   `json:"transaction_id,omitempty"`
+	ProxyName     string   `json:"proxy_name,omitempty"`
+	PreCheck      bool     `json:"pre_check,omitempty"`
+	Protocol      string   `json:"protocol,omitempty"`
+	SignKey       string   `json:"sign_key,omitempty"`
+	Timestamp     int64    `json:"timestamp,omitempty"`
+	MappedAddrs   []string `json:"mapped_addrs,omitempty"`
 	AssistedAddrs []string `json:"assisted_addrs,omitempty"`
 }
 
 type NatHoleClient struct {
-	TransactionID string `json:"transaction_id,omitempty"`
-
-	ProxyName string `json:"proxy_name,omitempty"`
-
-	Sid string `json:"sid,omitempty"`
-
-	MappedAddrs []string `json:"mapped_addrs,omitempty"`
-
+	TransactionID string   `json:"transaction_id,omitempty"`
+	ProxyName     string   `json:"proxy_name,omitempty"`
+	Sid           string   `json:"sid,omitempty"`
+	MappedAddrs   []string `json:"mapped_addrs,omitempty"`
 	AssistedAddrs []string `json:"assisted_addrs,omitempty"`
 }
 
 type PortsRange struct {
 	From int `json:"from,omitempty"`
-
-	To int `json:"to,omitempty"`
+	To   int `json:"to,omitempty"`
 }
 
 type NatHoleDetectBehavior struct {
-	Role string `json:"role,omitempty"` // sender or receiver
-
-	Mode int `json:"mode,omitempty"` // 0, 1, 2...
-
-	TTL int `json:"ttl,omitempty"`
-
-	SendDelayMs int `json:"send_delay_ms,omitempty"`
-
-	ReadTimeoutMs int `json:"read_timeout,omitempty"`
-
-	CandidatePorts []PortsRange `json:"candidate_ports,omitempty"`
-
-	SendRandomPorts int `json:"send_random_ports,omitempty"`
-
-	ListenRandomPorts int `json:"listen_random_ports,omitempty"`
+	Role              string       `json:"role,omitempty"` // sender or receiver
+	Mode              int          `json:"mode,omitempty"` // 0, 1, 2...
+	TTL               int          `json:"ttl,omitempty"`
+	SendDelayMs       int          `json:"send_delay_ms,omitempty"`
+	ReadTimeoutMs     int          `json:"read_timeout,omitempty"`
+	CandidatePorts    []PortsRange `json:"candidate_ports,omitempty"`
+	SendRandomPorts   int          `json:"send_random_ports,omitempty"`
+	ListenRandomPorts int          `json:"listen_random_ports,omitempty"`
 }
 
 type NatHoleResp struct {
-	TransactionID string `json:"transaction_id,omitempty"`
-
-	Sid string `json:"sid,omitempty"`
-
-	Protocol string `json:"protocol,omitempty"`
-
-	CandidateAddrs []string `json:"candidate_addrs,omitempty"`
-
-	AssistedAddrs []string `json:"assisted_addrs,omitempty"`
-
+	TransactionID  string                `json:"transaction_id,omitempty"`
+	Sid            string                `json:"sid,omitempty"`
+	Protocol       string                `json:"protocol,omitempty"`
+	CandidateAddrs []string              `json:"candidate_addrs,omitempty"`
+	AssistedAddrs  []string              `json:"assisted_addrs,omitempty"`
 	DetectBehavior NatHoleDetectBehavior `json:"detect_behavior,omitempty"`
-
-	Error string `json:"error,omitempty"`
+	Error          string                `json:"error,omitempty"`
 }
 
 type NatHoleSid struct {
 	TransactionID string `json:"transaction_id,omitempty"`
-
-	Sid string `json:"sid,omitempty"`
-
-	Response bool `json:"response,omitempty"`
-
-	Nonce string `json:"nonce,omitempty"`
+	Sid           string `json:"sid,omitempty"`
+	Response      bool   `json:"response,omitempty"`
+	Nonce         string `json:"nonce,omitempty"`
 }
 
 type NatHoleReport struct {
-	Sid string `json:"sid,omitempty"`
-
-	Success bool `json:"success,omitempty"`
+	Sid     string `json:"sid,omitempty"`
+	Success bool   `json:"success,omitempty"`
 }
 
 // ProxyMetrics is sent by frpc to frps to report traffic/session counts that
-
 // frps cannot observe itself — namely P2P (xtcp/xudp/xtcp+xudp) tunnel data,
-
 // which flows directly through the punched hole and never touches frps. Values
-
 // are DELTAS since the previous report (ConnsDelta may be negative), so the
-
 // server just applies AddTraffic / Open-CloseConnection on top of what it
-
 // already measures for the relay path (no double counting).
-
 type ProxyMetrics struct {
-	ProxyName string `json:"proxy_name,omitempty"`
-
-	ConnsDelta int64 `json:"conns_delta,omitempty"`
-
-	TrafficInDelta int64 `json:"traffic_in_delta,omitempty"`
-
-	TrafficOutDelta int64 `json:"traffic_out_delta,omitempty"`
+	ProxyName       string `json:"proxy_name,omitempty"`
+	ConnsDelta      int64  `json:"conns_delta,omitempty"`
+	TrafficInDelta  int64  `json:"traffic_in_delta,omitempty"`
+	TrafficOutDelta int64  `json:"traffic_out_delta,omitempty"`
 }

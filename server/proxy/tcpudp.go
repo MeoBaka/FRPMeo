@@ -97,19 +97,20 @@ func (pxy *TCPUDPProxy) Run() (remoteAddr string, err error) {
 
 	// Both halves serve the same peers, so they share one tracker: an IP that
 	// uses tcp and udp is one connection in the stats, not two.
-	name := pxy.GetName()
-	proxyType := pxy.GetConfigurer().GetBaseConfig().Type
-	pxy.peers = newPeerTracker(
-		func() { metrics.Server.OpenConnection(name, proxyType) },
-		func() { metrics.Server.CloseConnection(name, proxyType) },
-	)
+	pxy.trackPeers()
 
 	// --- TCP listener ---
-	listener, errRet := net.Listen("tcp", net.JoinHostPort(pxy.serverCfg.ProxyBindAddr, strconv.Itoa(pxy.realBindPort)))
+	listener, errRet := netpkg.ListenTCP(net.JoinHostPort(pxy.serverCfg.ProxyBindAddr, strconv.Itoa(pxy.realBindPort)))
 	if errRet != nil {
 		err = errRet
 		return
 	}
+	defer func() {
+		// The caller does not close a proxy that failed to start.
+		if err != nil {
+			listener.Close()
+		}
+	}()
 	pxy.listeners = append(pxy.listeners, listener)
 	pxy.startCommonTCPListenersHandler()
 	xl.Infof("tcp+udp proxy listen tcp port [%d]", pxy.realBindPort)
@@ -144,7 +145,8 @@ func (pxy *TCPUDPProxy) Run() (remoteAddr string, err error) {
 func (pxy *TCPUDPProxy) runUDPRelay() {
 	xl := pxy.xl
 
-	workConnReaderFn := func(payloadConn *msg.Conn) {
+	workConnReaderFn := func(payloadConn *msg.Conn, done chan<- struct{}) {
+		defer close(done)
 		for {
 			var (
 				rawMsg msg.Message
@@ -154,9 +156,6 @@ func (pxy *TCPUDPProxy) runUDPRelay() {
 			if rawMsg, errRet = payloadConn.ReadMsg(); errRet != nil {
 				xl.Warnf("read from workConn for udp error: %v", errRet)
 				_ = payloadConn.Close()
-				_ = errors.PanicToError(func() {
-					pxy.checkCloseCh <- 1
-				})
 				return
 			}
 			if err := payloadConn.SetReadDeadline(time.Time{}); err != nil {
@@ -217,10 +216,8 @@ func (pxy *TCPUDPProxy) runUDPRelay() {
 			if err != nil {
 				time.Sleep(1 * time.Second)
 				select {
-				case _, ok := <-pxy.checkCloseCh:
-					if !ok {
-						return
-					}
+				case <-pxy.checkCloseCh:
+					return
 				default:
 				}
 				continue
@@ -242,19 +239,40 @@ func (pxy *TCPUDPProxy) runUDPRelay() {
 				rwc = libio.WithCompression(rwc)
 			}
 			if pxy.GetLimiter() != nil {
-				rwc = libio.WrapReadWriteCloser(limit.NewReader(rwc, pxy.GetLimiter()), limit.NewWriter(rwc, pxy.GetLimiter()), func() error {
-					return rwc.Close()
-				})
+				// rwc.Close is bound before rwc is reassigned: a closure would call the
+				// wrapper's own Close and leave the work connection open.
+				rwc = libio.WrapReadWriteCloser(limit.NewReader(rwc, pxy.GetLimiter()), limit.NewWriter(rwc, pxy.GetLimiter()), rwc.Close)
 			}
 
-			pxy.workConn = netpkg.WrapReadWriteCloserToConn(rwc, workConn)
-			payloadConn := msg.NewConn(pxy.workConn, msg.NewReadWriter(pxy.workConn, pxy.wireProtocol))
+			conn := netpkg.WrapReadWriteCloserToConn(rwc, workConn)
+			pxy.mu.Lock()
+			if pxy.isClosed {
+				// Close ran while this connection was being fetched and could not
+				// have seen it.
+				pxy.mu.Unlock()
+				conn.Close()
+				return
+			}
+			pxy.workConn = conn
+			pxy.mu.Unlock()
+
+			payloadRW, err := msg.NewUDPPacketReadWriter(conn, pxy.wireProtocol, pxy.udpPacketCodec)
+			if err != nil {
+				xl.Errorf("create UDP packet read writer: %v", err)
+				conn.Close()
+				continue
+			}
+			payloadConn := msg.NewConn(conn, payloadRW)
 			ctx, cancel := context.WithCancel(context.Background())
-			go workConnReaderFn(payloadConn)
+			done := make(chan struct{})
+			go workConnReaderFn(payloadConn, done)
 			go workConnSenderFn(payloadConn, ctx)
-			_, ok := <-pxy.checkCloseCh
-			cancel()
-			if !ok {
+			select {
+			case <-done:
+				// the work connection died, get another one
+				cancel()
+			case <-pxy.checkCloseCh:
+				cancel()
 				return
 			}
 		}
@@ -268,7 +286,7 @@ func (pxy *TCPUDPProxy) runUDPRelay() {
 		IdleTimeout: time.Duration(pxy.serverCfg.UDPSessionTimeout) * time.Second,
 	}
 	go func() {
-		udp.ForwardUserConn(pxy.udpConn, pxy.readCh, pxy.sendCh, int(pxy.serverCfg.UDPPacketSize), tracker, pxy.newUDPAdmitFilter(pxy.realBindPort))
+		udp.ForwardUserConn(pxy.udpConn, pxy.readCh, pxy.sendCh, int(pxy.serverCfg.UDPPacketSize), tracker, pxy.newUDPPacketFilter(pxy.realBindPort))
 		pxy.Close()
 	}()
 }
@@ -289,7 +307,9 @@ func (pxy *TCPUDPProxy) Close() {
 		close(pxy.checkCloseCh)
 		close(pxy.readCh)
 		close(pxy.sendCh)
+
+		// Only once: by a second Close the port may belong to another proxy.
+		pxy.rc.TCPPortManager.Release(pxy.realBindPort)
+		pxy.rc.UDPPortManager.Release(pxy.realBindPort)
 	}
-	pxy.rc.TCPPortManager.Release(pxy.realBindPort)
-	pxy.rc.UDPPortManager.Release(pxy.realBindPort)
 }

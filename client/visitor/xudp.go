@@ -64,9 +64,9 @@ func (sv *XUDPVisitor) Run() (err error) {
 	sv.ctx, sv.cancel = context.WithCancel(sv.ctx)
 
 	if sv.cfg.Protocol == "kcp" {
-		sv.session = NewKCPTunnelSession()
+		sv.session = NewKCPTunnelSession(sv.clientCfg.Transport.KCPWindow, sv.cfg.SecretKey)
 	} else {
-		sv.session = NewQUICTunnelSession(sv.clientCfg)
+		sv.session = NewQUICTunnelSession(sv.clientCfg, sv.cfg.SecretKey)
 	}
 
 	xl := xlog.FromContextSafe(sv.ctx)

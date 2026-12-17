@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	netpkg "github.com/fatedier/frp/pkg/util/net"
 	"github.com/fatedier/frp/pkg/util/vhost"
 	"github.com/fatedier/frp/server/ports"
 )
@@ -70,7 +71,7 @@ func (ctl *MinecraftGroupController) Listen(ctx context.Context, port int, route
 			return nil, fmt.Errorf("acquire minecraft port [%d] error: %v", port, err)
 		}
 		address := net.JoinHostPort(ctl.proxyBindAddr, strconv.Itoa(realPort))
-		l, err := net.Listen("tcp", address)
+		l, err := netpkg.ListenTCP(address)
 		if err != nil {
 			ctl.portManager.Release(realPort)
 			return nil, err

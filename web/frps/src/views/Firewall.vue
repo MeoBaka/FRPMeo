@@ -4,9 +4,9 @@
       <div>
         <h1 class="page-title">Firewall</h1>
         <p class="page-subtitle">
-          Native access control by source IP and destination port. Order: manual rules -> reputation provider
-          (optional) -> default policy. frps queries the provider; it does not
-          host a blocklist itself.
+          Access control by source address and destination port. Order: manual
+          rules -> reputation provider (optional) -> default policy. frps asks
+          the provider; it does not host a blocklist itself.
         </p>
       </div>
       <div class="enable-box">
@@ -19,46 +19,74 @@
     <el-card class="section" shadow="never">
       <div class="card-title">Scope</div>
       <p class="hint">
-        Rules match the source IP and the frps port it connects to (tcp, udp,
-        http, https, mc, pe, tcpmux, tcp+udp). A port belongs to one proxy at a
-        time, so a rule survives a proxy being re-registered under a new name.
-        Note that http / https proxies share the vhost port and mc proxies may
-        share a port, so a rule there covers all of them. stcp / xtcp and their
-        udp variants are visitor-authenticated and are not covered.
+        Rules match the source address and the frps port it connects to (tcp,
+        udp, http, https, mc, pe, tcpmux, tcp+udp). A port belongs to one proxy
+        at a time, so a rule survives a proxy being re-registered under a new
+        name. http / https proxies share the vhost port and mc proxies may share
+        a port, so a rule there covers all of them. stcp / sudp / xtcp visitors
+        are checked as connections to bindPort from the visitor's frpc.
       </p>
-      <div class="fg-inline" style="margin-top:12px">
+      <div class="fg-inline" style="margin-top: 12px">
         <label>Also protect the frps control port</label>
         <el-switch v-model="snap.controlPort" @change="save" />
         <span class="hint">
-          Applies rules to frpc clients connecting to bindPort, before login -
-          name that port in a rule to block a client from logging in. Careful:
-          with default policy "deny" this locks out every client that has no
-          explicit allow rule.
+          Applies rules to frpc clients connecting to bindPort (and the kcp,
+          quic and ssh gateway ports), before login - name that port in a rule
+          to keep a client out. Careful: with default policy "deny" this locks
+          out every client that has no explicit allow rule.
         </span>
       </div>
 
-      <div class="fg-inline" style="margin-top:12px">
+      <div class="fg-inline" style="margin-top: 12px">
         <label>Also protect this dashboard</label>
         <el-switch v-model="snap.webPort" @change="save" />
         <span class="hint">
-          Applies rules to webServer.port, on accept and so before the TLS
-          handshake. Careful: this page is what edits these rules, so a rule or
-          default policy that blocks the port can only be undone by editing
-          frps_firewall.json on the server and restarting frps.
+          Applies rules to webServer.port, and to metricsServer.port when that
+          is set, on accept and so before the TLS handshake. Careful: this page
+          is what edits these rules, so a rule or default policy that blocks the
+          port can only be undone by editing frps_firewall.json on the server
+          and restarting frps.
         </span>
       </div>
     </el-card>
 
     <!-- Reputation provider -->
     <el-card class="section" shadow="never">
-      <div class="card-title">Blacklist provider (for unknown IPs)</div>
-      <div class="bar">
+      <div class="bar" style="justify-content: space-between">
+        <div class="card-title" style="margin: 0">
+          Blacklist provider (for addresses no rule names)
+        </div>
+        <div class="bar" style="margin: 0" v-if="snap.provider.mode !== 'off'">
+          <el-tag :type="providerTag.type" disable-transitions>
+            {{ providerTag.text }}
+          </el-tag>
+          <el-button size="small" @click="loadProviderStatus">Refresh</el-button>
+        </div>
+      </div>
+      <p
+        v-if="snap.provider.mode !== 'off' && providerStatus.state === 'unavailable'"
+        class="hint warn"
+      >
+        Unreachable since {{ sinceText(providerStatus.since) }}<span
+          v-if="providerStatus.lastError"
+        >: {{ providerStatus.lastError }}</span>. The control port and this dashboard stay open;
+        proxies keep each address's last answer and
+        {{ snap.provider.failOpen ? 'let through' : 'refuse' }} addresses the
+        provider has not answered for yet.
+      </p>
+      <p v-else-if="snap.provider.mode !== 'off' && providerStatus.state === 'ok'" class="hint">
+        Answering since {{ sinceText(providerStatus.since) }} - answers on hand
+        for {{ providerStatus.answered }} addresses, {{ providerStatus.listed }}
+        of them listed.
+      </p>
+
+      <div class="bar" style="margin-top: 12px">
         <el-select v-model="snap.provider.mode" class="w220">
           <el-option label="Off (rules + default only)" value="off" />
           <el-option label="FRPControl" value="frpcontrol" />
           <el-option label="Custom API" value="custom" />
         </el-select>
-        <span class="hint">frps asks this API whether an unknown source IP is blacklisted (cached).</span>
+        <span class="hint">frps asks this API whether a source address is blacklisted, and caches the answer.</span>
       </div>
 
       <!-- FRPControl: only URL + key -->
@@ -71,7 +99,10 @@
           <label>API key</label>
           <el-input v-model="snap.provider.frpControlAPIKey" placeholder="fwk_xxx" show-password />
         </div>
-        <p class="hint fg-wide">frps calls POST {url}/api/fw/check with header X-API-Key and reads results.0.blacklisted.</p>
+        <p class="hint fg-wide">
+          frps calls POST {url}/api/fw/check with header X-API-Key and reads
+          results.0.blacklisted (and results.0.reason, when given).
+        </p>
       </div>
 
       <!-- Custom -->
@@ -98,21 +129,47 @@
           <label>Blocked JSON path (dot, supports {ip} + array index)</label>
           <el-input v-model="snap.provider.blockedPath" placeholder="results.0.blacklisted" />
         </div>
+        <div class="fg-wide">
+          <label>Reason JSON path (optional, only reaches the log)</label>
+          <el-input v-model="snap.provider.reasonPath" placeholder="results.0.reason" />
+        </div>
       </div>
 
       <!-- common (frpcontrol / custom) -->
-      <div v-if="snap.provider.mode !== 'off'" class="field-grid" style="margin-top:12px">
+      <div v-if="snap.provider.mode !== 'off'" class="field-grid" style="margin-top: 12px">
         <div><label>Cache TTL (s)</label><el-input v-model.number="snap.provider.cacheTTLSec" type="number" placeholder="300" /></div>
         <div><label>Timeout (ms)</label><el-input v-model.number="snap.provider.timeoutMs" type="number" placeholder="800" /></div>
-        <div class="fg-inline"><label>Fail-open</label><el-switch v-model="snap.provider.failOpen" /><span class="hint">off = block on error</span></div>
+        <div class="fg-inline fg-wide">
+          <label>Fail-open</label>
+          <el-switch v-model="snap.provider.failOpen" />
+          <span class="hint">
+            What a proxy does with an address the provider has never answered
+            for while the provider is unreachable: on lets it through, off (the
+            default) refuses it. Addresses with an answer keep it through an
+            outage, and the control port and this dashboard never refuse anyone
+            because the provider is down.
+          </span>
+        </div>
         <div class="fg-inline"><label>Insecure TLS</label><el-switch v-model="snap.provider.insecureTLS" /><span class="hint">self-signed https</span></div>
+        <div class="fg-inline fg-wide">
+          <label>Wait for the first answer</label>
+          <el-switch v-model="snap.provider.blocking" />
+          <span class="hint">
+            Proxies only, off by default. Off, the first connection from a new
+            address is judged by the rules and the default policy while the
+            lookup runs behind it, and every connection after that has the
+            answer. On, that first connection waits for the provider - up to the
+            timeout, and on a udp proxy with every other packet waiting behind
+            it. Refreshing an answer past its TTL never waits either way.
+          </span>
+        </div>
       </div>
 
       <!-- The provider form is free text, so it saves on demand rather than on
            every keystroke. Everything else on this page applies on change. -->
-      <div class="bar" style="margin-top:12px">
+      <div class="bar" style="margin-top: 12px">
         <div class="grow" />
-        <el-button type="primary" :loading="saving" @click="save">Save provider</el-button>
+        <el-button type="primary" :loading="saving" @click="saveProvider">Save provider</el-button>
       </div>
     </el-card>
 
@@ -135,8 +192,17 @@
             <el-tag :type="row.action === 'allow' ? 'success' : 'danger'" disable-transitions>{{ row.action }}</el-tag>
           </template>
         </el-table-column>
-        <el-table-column label="CIDR / IP" min-width="130"><template #default="{ row }">{{ row.cidr || 'any' }}</template></el-table-column>
-        <el-table-column label="Port" min-width="120"><template #default="{ row }">{{ row.port || 'all' }}</template></el-table-column>
+        <el-table-column label="Source" min-width="200">
+          <template #default="{ row }">
+            <div>{{ row.cidr || 'any' }}</div>
+            <div v-if="domainOf(row)" class="hint" style="margin: 2px 0 0">
+              <span v-if="domainOf(row)!.addresses?.length">-> {{ domainOf(row)!.addresses!.join(', ') }}</span>
+              <span v-else>not resolved yet</span>
+              <el-tag v-if="domainOf(row)!.error" type="warning" size="small" style="margin-left: 6px" :title="domainOf(row)!.error">lookup failing</el-tag>
+            </div>
+          </template>
+        </el-table-column>
+        <el-table-column label="Port" min-width="110"><template #default="{ row }">{{ row.port || 'all' }}</template></el-table-column>
         <el-table-column label="Expires" min-width="110"><template #default="{ row }">{{ expiryText(row.expiresAt) }}</template></el-table-column>
         <el-table-column label="Note" prop="note" min-width="120" />
         <el-table-column label="" width="170" align="right">
@@ -167,10 +233,19 @@
         <el-form-item label="Action">
           <el-select v-model="dialog.rule.action"><el-option label="allow" value="allow" /><el-option label="deny" value="deny" /></el-select>
         </el-form-item>
-        <el-form-item label="CIDR / IP"><el-input v-model="dialog.rule.cidr" placeholder="1.2.3.0/24, ::1, 1.2.3.4 (blank=any)" /></el-form-item>
+        <el-form-item label="Source">
+          <el-input v-model="dialog.rule.cidr" placeholder="1.2.3.0/24, ::1, 1.2.3.4, office.example.com (blank=any)" />
+          <div class="hint" style="margin-top: 4px">
+            An address, a CIDR block, or a domain name. A domain is resolved in
+            the background and looked up again on an interval, so a rule can
+            name a connection whose address moves - a home line on dynamic DNS,
+            say - and keep meaning the same thing. It works either way round:
+            allow follows the name in, deny follows it out.
+          </div>
+        </el-form-item>
         <el-form-item label="Port">
           <el-input v-model="dialog.rule.port" placeholder="all" />
-          <div class="hint" style="margin-top:4px">
+          <div class="hint" style="margin-top: 4px">
             The frps port the client connects to: a single port (6000), a lo-hi
             range (6000-6010), a list (80,443,7000-7010), or all. Left blank it
             becomes all.
@@ -180,7 +255,7 @@
           <el-select v-model="dialog.duration" class="w160">
             <el-option label="Permanent" value="perm" /><el-option label="14 days" value="14" /><el-option label="Custom days" value="custom" />
           </el-select>
-          <el-input v-if="dialog.duration === 'custom'" v-model.number="dialog.days" type="number" class="w90" style="margin-left:8px" />
+          <el-input v-if="dialog.duration === 'custom'" v-model.number="dialog.days" type="number" class="w90" style="margin-left: 8px" />
         </el-form-item>
         <el-form-item label="Note"><el-input v-model="dialog.rule.note" /></el-form-item>
       </el-form>
@@ -193,26 +268,101 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, onMounted } from 'vue'
+import { ref, reactive, computed, onMounted, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { http } from '../api/http'
 
+// cidr is an address, a CIDR block or a domain name.
 interface Rule { id?: string; action: string; cidr: string; port: string; note: string; expiresAt?: number }
 interface Provider {
   mode: string
   frpControlURL: string; frpControlAPIKey: string
-  url: string; method: string; body: string; headers: Record<string, string>; blockedPath: string
-  cacheTTLSec: number; timeoutMs: number; failOpen: boolean; insecureTLS: boolean
+  url: string; method: string; body: string; headers: Record<string, string>; blockedPath: string; reasonPath: string
+  cacheTTLSec: number; timeoutMs: number; failOpen: boolean; insecureTLS: boolean; blocking: boolean
 }
-interface Snap { enabled: boolean; controlPort: boolean; webPort: boolean; default: string; rules: Rule[]; provider: Provider }
+// What a rule's domain currently resolves to. A name that stopped resolving is
+// still matching its old addresses, which has to be visible.
+interface DomainStatus {
+  domain: string
+  addresses?: string[]
+  resolvedSecondsAgo?: number
+  error?: string
+}
+// Whether the provider is answering. The one place to see an outage without
+// reading the frps log.
+interface ProviderStatus {
+  mode: string
+  state: 'off' | 'unknown' | 'ok' | 'unavailable'
+  since?: number
+  lastError?: string
+  answered: number
+  listed: number
+}
+
+interface Snap {
+  enabled: boolean; controlPort: boolean; webPort: boolean; default: string
+  rules: Rule[]; provider: Provider; domainRefreshSec: number
+}
 
 function defProvider(): Provider {
-  return { mode: 'off', frpControlURL: '', frpControlAPIKey: '', url: '', method: 'GET', body: '', headers: {}, blockedPath: '', cacheTTLSec: 300, timeoutMs: 800, failOpen: false, insecureTLS: false }
+  return { mode: 'off', frpControlURL: '', frpControlAPIKey: '', url: '', method: 'GET', body: '', headers: {}, blockedPath: '', reasonPath: '', cacheTTLSec: 300, timeoutMs: 800, failOpen: false, insecureTLS: false, blocking: false }
 }
 
 const loading = ref(false)
 const saving = ref(false)
-const snap = reactive<Snap>({ enabled: true, controlPort: false, webPort: false, default: 'allow', rules: [], provider: defProvider() })
+
+const snap = reactive<Snap>({ enabled: true, controlPort: false, webPort: false, default: 'allow', rules: [], provider: defProvider(), domainRefreshSec: 60 })
+
+// Refreshed on demand rather than polled: a timer on every open dashboard
+// would be its own small flood.
+const providerStatus = reactive<ProviderStatus>({ mode: 'off', state: 'off', answered: 0, listed: 0 })
+
+async function loadProviderStatus() {
+  try {
+    Object.assign(providerStatus, { since: 0, lastError: '' }, await http.get<ProviderStatus>('../api/firewall/provider'))
+  } catch {
+    // A diagnostic, not the page.
+  }
+}
+
+const providerTag = computed(() => {
+  switch (providerStatus.state) {
+    case 'ok':
+      return { type: 'success' as const, text: 'answering' }
+    case 'unavailable':
+      return { type: 'danger' as const, text: 'unreachable' }
+    case 'unknown':
+      return { type: 'info' as const, text: 'not asked yet' }
+    default:
+      return { type: 'info' as const, text: 'not saved yet' }
+  }
+})
+
+function sinceText(sec?: number) {
+  if (!sec) return 'now'
+  return new Date(sec * 1000).toLocaleString()
+}
+
+// What each domain named by a rule resolves to, keyed by name so the rules
+// table can show it under the rule that named it.
+const domainStatus = ref<DomainStatus[]>([])
+
+async function loadDomainStatus() {
+  try {
+    domainStatus.value = (await http.get<DomainStatus[]>('../api/firewall/domains')) || []
+  } catch {
+    // A diagnostic, not the page. The rules themselves are already shown.
+    domainStatus.value = []
+  }
+}
+
+// Empty for a rule whose source is an address or a block - there is nothing to
+// resolve and nothing to say.
+function domainOf(row: Rule): DomainStatus | undefined {
+  const t = (row.cidr || '').trim().toLowerCase().replace(/\.$/, '')
+  if (!t) return undefined
+  return domainStatus.value.find((d) => d.domain === t)
+}
 
 const headersText = computed({
   get: () => Object.entries(snap.provider.headers || {}).map(([k, v]) => `${k}: ${v}`).join('\n'),
@@ -234,12 +384,15 @@ const page = ref(1)
 const pageSize = ref(10)
 
 const pagedRules = computed(() => {
-  // Deleting the last row of the last page would otherwise strand us on an
-  // empty page.
-  const pages = Math.max(1, Math.ceil(snap.rules.length / pageSize.value))
-  if (page.value > pages) page.value = pages
   const start = (page.value - 1) * pageSize.value
   return snap.rules.slice(start, start + pageSize.value)
+})
+
+// Deleting the last row of the last page would otherwise strand us on an empty
+// page.
+watch([() => snap.rules.length, pageSize], () => {
+  const pages = Math.max(1, Math.ceil(snap.rules.length / pageSize.value))
+  if (page.value > pages) page.value = pages
 })
 
 // Row position on the current page -> position in the full, ordered rule list.
@@ -263,6 +416,7 @@ async function load() {
     snap.provider = { ...defProvider(), ...(s.provider || {}) }
     if (!snap.provider.mode) snap.provider.mode = 'off'
     if (!snap.provider.headers) snap.provider.headers = {}
+    snap.domainRefreshSec = s.domainRefreshSec || 60
   } catch (e: any) {
     ElMessage.error('Load failed: ' + (e.message || e))
   } finally {
@@ -276,7 +430,7 @@ async function load() {
 async function persist(okMsg: string) {
   saving.value = true
   try {
-    await http.put('../api/firewall', { enabled: snap.enabled, controlPort: snap.controlPort, webPort: snap.webPort, default: snap.default, rules: snap.rules, provider: snap.provider })
+    await http.put('../api/firewall', { enabled: snap.enabled, controlPort: snap.controlPort, webPort: snap.webPort, default: snap.default, rules: snap.rules, provider: snap.provider, domainRefreshSec: snap.domainRefreshSec })
     ElMessage.success(okMsg)
     return true
   } catch (e: any) {
@@ -289,13 +443,22 @@ async function persist(okMsg: string) {
 
 const save = () => persist('Saved')
 
+async function saveProvider() {
+  if (await persist('Provider saved')) {
+    await loadProviderStatus()
+  }
+}
+
 // Rule edits take effect on the spot. A rule list that needed a separate Save
 // would be a trap in the other direction too: deleting a rule and walking away
 // while it is still blocking traffic.
 async function applyRules(okMsg: string, undo: Rule[]) {
   if (!(await persist(okMsg))) {
     snap.rules = undo
+    return
   }
+  // A rule change can add or drop a domain, so what they cover moves with it.
+  await loadDomainStatus()
 }
 
 function openAdd() {
@@ -351,7 +514,10 @@ async function moveUp(i: number) {
   await applyRules('Order updated', undo)
 }
 
-onMounted(load)
+onMounted(async () => {
+  await load()
+  await Promise.all([loadDomainStatus(), loadProviderStatus()])
+})
 </script>
 
 <style scoped>
@@ -365,6 +531,7 @@ onMounted(load)
 .pager { margin-top: 12px; display: flex; justify-content: flex-end; }
 .field label, .field-grid label, .fg-inline label { font-size: 12px; color: var(--text-muted, #909399); }
 .hint { font-size: 12px; color: var(--text-muted, #909399); margin: 0; }
+.hint.warn { color: var(--el-color-danger, #f56c6c); margin-top: 8px; }
 .w120 { width: 120px; } .w160 { width: 160px; } .w220 { width: 220px; } .w90 { width: 90px; }
 .field-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .fg-wide { grid-column: 1 / -1; display: flex; flex-direction: column; gap: 6px; }

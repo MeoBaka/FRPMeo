@@ -1,33 +1,22 @@
 // Copyright 2016 fatedier, fatedier@gmail.com
-
 //
-
 // Licensed under the Apache License, Version 2.0 (the "License");
-
 // you may not use this file except in compliance with the License.
-
 // You may obtain a copy of the License at
-
 //
-
 //     http://www.apache.org/licenses/LICENSE-2.0
-
 //
-
 // Unless required by applicable law or agreed to in writing, software
-
 // distributed under the License is distributed on an "AS IS" BASIS,
-
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-
 // See the License for the specific language governing permissions and
-
 // limitations under the License.
 
 package net
 
 import (
 	"context"
+	"crypto/hkdf"
 	"crypto/sha256"
 	"errors"
 	"io"
@@ -37,10 +26,52 @@ import (
 
 	libcrypto "github.com/fatedier/golib/crypto"
 	quic "github.com/quic-go/quic-go"
-	"golang.org/x/crypto/hkdf"
 
 	"github.com/fatedier/frp/pkg/util/xlog"
 )
+
+// lingerSetter is what a TCP connection offers, directly or through a wrapper.
+type lingerSetter interface {
+	SetLinger(sec int) error
+}
+
+// unwrapper is implemented by the conn wrappers that keep the original around.
+type unwrapper interface {
+	Unwrap() net.Conn
+}
+
+// ArmReset makes the next Close on c send a TCP RST instead of the four-way FIN
+// handshake, and reports whether it could.
+//
+// For rejected connections rather than ordinary ones. A graceful close leaves
+// the socket that initiated it in TIME_WAIT for two maximum segment lifetimes -
+// a minute on Linux - so under a flood the side doing the refusing accumulates
+// kernel state proportional to the attack, which is the wrong way round. A
+// reset leaves nothing behind.
+//
+// It is the wrong choice for anything a person sees: a browser reads RST as a
+// network error and many clients retry harder because of it, so an http
+// rejection should be an http response instead.
+//
+// Does nothing for non-TCP transports (kcp, quic, unix sockets), where there is
+// no linger option and no TIME_WAIT to avoid.
+func ArmReset(c net.Conn) bool {
+	for range 8 { // bounded: a wrapper chain this deep is a bug, not a shape
+		if ls, ok := c.(lingerSetter); ok {
+			return ls.SetLinger(0) == nil
+		}
+		u, ok := c.(unwrapper)
+		if !ok {
+			return false
+		}
+		inner := u.Unwrap()
+		if inner == nil || inner == c {
+			return false
+		}
+		c = inner
+	}
+	return false
+}
 
 type ContextGetter interface {
 	Context() context.Context
@@ -54,7 +85,6 @@ func NewLogFromConn(conn net.Conn) *xlog.Logger {
 	if c, ok := conn.(ContextGetter); ok {
 		return xlog.FromContextSafe(c.Context())
 	}
-
 	return xlog.New()
 }
 
@@ -62,12 +92,10 @@ func NewContextFromConn(conn net.Conn) context.Context {
 	if c, ok := conn.(ContextGetter); ok {
 		return c.Context()
 	}
-
 	return context.Background()
 }
 
 // ContextConn is the connection with context
-
 type ContextConn struct {
 	net.Conn
 
@@ -77,8 +105,7 @@ type ContextConn struct {
 func NewContextConn(ctx context.Context, c net.Conn) *ContextConn {
 	return &ContextConn{
 		Conn: c,
-
-		ctx: ctx,
+		ctx:  ctx,
 	}
 }
 
@@ -88,6 +115,13 @@ func (c *ContextConn) WithContext(ctx context.Context) {
 
 func (c *ContextConn) Context() context.Context {
 	return c.ctx
+}
+
+// Unwrap exposes the connection underneath so helpers that need the real
+// transport - ArmReset wanting a *net.TCPConn - can reach past the wrapper.
+// Embedding only promotes net.Conn's own methods, not SetLinger.
+func (c *ContextConn) Unwrap() net.Conn {
+	return c.Conn
 }
 
 type WrapReadWriteCloserConn struct {
@@ -101,8 +135,7 @@ type WrapReadWriteCloserConn struct {
 func WrapReadWriteCloserToConn(rwc io.ReadWriteCloser, underConn net.Conn) *WrapReadWriteCloserConn {
 	return &WrapReadWriteCloserConn{
 		ReadWriteCloser: rwc,
-
-		underConn: underConn,
+		underConn:       underConn,
 	}
 }
 
@@ -110,7 +143,6 @@ func (conn *WrapReadWriteCloserConn) LocalAddr() net.Addr {
 	if conn.underConn != nil {
 		return conn.underConn.LocalAddr()
 	}
-
 	return (*net.TCPAddr)(nil)
 }
 
@@ -122,11 +154,9 @@ func (conn *WrapReadWriteCloserConn) RemoteAddr() net.Addr {
 	if conn.remoteAddr != nil {
 		return conn.remoteAddr
 	}
-
 	if conn.underConn != nil {
 		return conn.underConn.RemoteAddr()
 	}
-
 	return (*net.TCPAddr)(nil)
 }
 
@@ -134,7 +164,6 @@ func (conn *WrapReadWriteCloserConn) SetDeadline(t time.Time) error {
 	if conn.underConn != nil {
 		return conn.underConn.SetDeadline(t)
 	}
-
 	return &net.OpError{Op: "set", Net: "wrap", Source: nil, Addr: nil, Err: errors.New("deadline not supported")}
 }
 
@@ -142,7 +171,6 @@ func (conn *WrapReadWriteCloserConn) SetReadDeadline(t time.Time) error {
 	if conn.underConn != nil {
 		return conn.underConn.SetReadDeadline(t)
 	}
-
 	return &net.OpError{Op: "set", Net: "wrap", Source: nil, Addr: nil, Err: errors.New("deadline not supported")}
 }
 
@@ -150,7 +178,6 @@ func (conn *WrapReadWriteCloserConn) SetWriteDeadline(t time.Time) error {
 	if conn.underConn != nil {
 		return conn.underConn.SetWriteDeadline(t)
 	}
-
 	return &net.OpError{Op: "set", Net: "wrap", Source: nil, Addr: nil, Err: errors.New("deadline not supported")}
 }
 
@@ -158,121 +185,91 @@ type CloseNotifyConn struct {
 	net.Conn
 
 	// 1 means closed
-
 	closeFlag atomic.Int32
 
 	closeFn func(error)
 }
 
 // closeFn will be only called once with the error (nil if Close() was called, non-nil if CloseWithError() was called)
-
 func WrapCloseNotifyConn(c net.Conn, closeFn func(error)) *CloseNotifyConn {
 	return &CloseNotifyConn{
-		Conn: c,
-
+		Conn:    c,
 		closeFn: closeFn,
 	}
 }
 
 func (cc *CloseNotifyConn) Close() (err error) {
 	pflag := cc.closeFlag.Swap(1)
-
 	if pflag == 0 {
-
 		err = cc.Conn.Close()
-
 		if cc.closeFn != nil {
 			cc.closeFn(nil)
 		}
-
 	}
-
 	return
 }
 
 // CloseWithError closes the connection and passes the error to the close callback.
-
 func (cc *CloseNotifyConn) CloseWithError(err error) error {
 	pflag := cc.closeFlag.Swap(1)
-
 	if pflag == 0 {
-
 		closeErr := cc.Conn.Close()
-
 		if cc.closeFn != nil {
 			cc.closeFn(err)
 		}
-
 		return closeErr
-
 	}
-
 	return nil
 }
 
 type StatsConn struct {
 	net.Conn
 
-	closed atomic.Int64 // 1 means closed
-
-	totalRead int64
-
-	totalWrite int64
-
-	statsFunc func(totalRead, totalWrite int64)
+	closed     atomic.Int64 // 1 means closed
+	totalRead  atomic.Int64
+	totalWrite atomic.Int64
+	statsFunc  func(totalRead, totalWrite int64)
 }
 
 func WrapStatsConn(conn net.Conn, statsFunc func(total, totalWrite int64)) *StatsConn {
 	return &StatsConn{
-		Conn: conn,
-
+		Conn:      conn,
 		statsFunc: statsFunc,
 	}
 }
 
 func (statsConn *StatsConn) Read(p []byte) (n int, err error) {
 	n, err = statsConn.Conn.Read(p)
-
-	statsConn.totalRead += int64(n)
-
+	statsConn.totalRead.Add(int64(n))
 	return
 }
 
 func (statsConn *StatsConn) Write(p []byte) (n int, err error) {
 	n, err = statsConn.Conn.Write(p)
-
-	statsConn.totalWrite += int64(n)
-
+	statsConn.totalWrite.Add(int64(n))
 	return
 }
 
 func (statsConn *StatsConn) Close() (err error) {
 	old := statsConn.closed.Swap(1)
-
 	if old != 1 {
-
 		err = statsConn.Conn.Close()
-
 		if statsConn.statsFunc != nil {
-			statsConn.statsFunc(statsConn.totalRead, statsConn.totalWrite)
+			statsConn.statsFunc(statsConn.totalRead.Load(), statsConn.totalWrite.Load())
 		}
-
 	}
-
 	return
 }
 
 type wrapQuicStream struct {
 	*quic.Stream
-
 	c *quic.Conn
 }
 
 func QuicStreamToNetConn(s *quic.Stream, c *quic.Conn) net.Conn {
 	return &wrapQuicStream{
 		Stream: s,
-
-		c: c,
+		c:      c,
 	}
 }
 
@@ -280,7 +277,6 @@ func (conn *wrapQuicStream) LocalAddr() net.Addr {
 	if conn.c != nil {
 		return conn.c.LocalAddr()
 	}
-
 	return (*net.TCPAddr)(nil)
 }
 
@@ -288,31 +284,25 @@ func (conn *wrapQuicStream) RemoteAddr() net.Addr {
 	if conn.c != nil {
 		return conn.c.RemoteAddr()
 	}
-
 	return (*net.TCPAddr)(nil)
 }
 
 func (conn *wrapQuicStream) Close() error {
 	conn.CancelRead(0)
-
 	return conn.Stream.Close()
 }
 
 func NewCryptoReadWriter(rw io.ReadWriter, key []byte) (io.ReadWriter, error) {
 	encReader := libcrypto.NewReader(rw, key)
-
 	encWriter, err := libcrypto.NewWriter(rw, key)
 	if err != nil {
 		return nil, err
 	}
-
 	return struct {
 		io.Reader
-
 		io.Writer
 	}{
 		Reader: encReader,
-
 		Writer: encWriter,
 	}, nil
 }
@@ -321,37 +311,25 @@ type AEADCryptoRole int
 
 const (
 	AEADCryptoRoleClient AEADCryptoRole = iota + 1
-
 	AEADCryptoRoleServer
 )
 
 const (
-	aeadControlHKDFInfoPrefix = "frp wire v2 control aead"
-
+	aeadControlHKDFInfoPrefix   = "frp wire v2 control aead"
 	aeadDirectionClientToServer = "client-to-server"
-
 	aeadDirectionServerToClient = "server-to-client"
 )
 
 // NewAEADCryptoReadWriter wraps rw with framed AEAD encryption for the v2
-
 // control channel. Frames and their order are authenticated, but end-of-stream
-
 // is not: a clean EOF at a frame boundary is returned as normal EOF by the
-
 // underlying AEAD stream. Protocols that need truncation detection for finite
-
 // objects must add their own authenticated final message.
-
 func NewAEADCryptoReadWriter(
 	rw io.ReadWriter,
-
 	key []byte,
-
 	role AEADCryptoRole,
-
 	algorithm string,
-
 	transcriptHash []byte,
 ) (io.ReadWriter, error) {
 	clientToServerKey, serverToClientKey, err := deriveAEADControlKeys(key, algorithm, transcriptHash)
@@ -360,52 +338,36 @@ func NewAEADCryptoReadWriter(
 	}
 
 	var readKey, writeKey []byte
-
 	switch role {
-
 	case AEADCryptoRoleClient:
-
 		readKey = serverToClientKey
-
 		writeKey = clientToServerKey
-
 	case AEADCryptoRoleServer:
-
 		readKey = clientToServerKey
-
 		writeKey = serverToClientKey
-
 	default:
-
 		return nil, errors.New("invalid aead crypto role")
-
 	}
 
 	encReader, err := libcrypto.NewAEADStreamReader(rw, libcrypto.AEADStreamOptions{
 		Algorithm: libcrypto.AEADAlgorithm(algorithm),
-
-		Key: readKey,
+		Key:       readKey,
 	})
 	if err != nil {
 		return nil, err
 	}
-
 	encWriter, err := libcrypto.NewAEADStreamWriter(rw, libcrypto.AEADStreamOptions{
 		Algorithm: libcrypto.AEADAlgorithm(algorithm),
-
-		Key: writeKey,
+		Key:       writeKey,
 	})
 	if err != nil {
 		return nil, err
 	}
-
 	return struct {
 		io.Reader
-
 		io.Writer
 	}{
 		Reader: encReader,
-
 		Writer: encWriter,
 	}, nil
 }
@@ -415,25 +377,14 @@ func deriveAEADControlKeys(key []byte, algorithm string, transcriptHash []byte) 
 	if err != nil {
 		return nil, nil, err
 	}
-
 	serverToClientKey, err = deriveAEADControlKey(key, algorithm, transcriptHash, aeadDirectionServerToClient)
 	if err != nil {
 		return nil, nil, err
 	}
-
 	return clientToServerKey, serverToClientKey, nil
 }
 
 func deriveAEADControlKey(key []byte, algorithm string, transcriptHash []byte, direction string) ([]byte, error) {
-	info := []byte(aeadControlHKDFInfoPrefix + " " + algorithm + " " + direction)
-
-	reader := hkdf.New(sha256.New, key, transcriptHash, info)
-
-	out := make([]byte, libcrypto.AEADKeySize)
-
-	if _, err := io.ReadFull(reader, out); err != nil {
-		return nil, err
-	}
-
-	return out, nil
+	info := aeadControlHKDFInfoPrefix + " " + algorithm + " " + direction
+	return hkdf.Key(sha256.New, key, transcriptHash, info, libcrypto.AEADKeySize)
 }

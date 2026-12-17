@@ -24,6 +24,9 @@ class BaseProxy {
   multiplexer: string
   routeByHTTPUser: string
 
+  // Secure access summary; empty when it is off
+  secure: string
+
   constructor(proxyStats: any) {
     this.name = proxyStats.name
     this.type = ''
@@ -57,7 +60,48 @@ class BaseProxy {
     this.subdomain = ''
     this.multiplexer = ''
     this.routeByHTTPUser = ''
+    this.secure = describeSecure(proxyStats.conf?.secure)
   }
+}
+
+// How each secure method reads in the summary. "http" is header, form and json
+// together, the first version's single switch.
+const SECURE_METHOD_LABELS: Record<string, string> = {
+  link: 'link',
+  basic: 'sign-in prompt',
+  header: 'header',
+  form: 'POST form',
+  json: 'POST JSON',
+  bearer: 'bearer token',
+  http: 'header / POST',
+  line: 'first line',
+}
+
+// describeSecure sums up a proxy's secure access settings in one line. frps
+// never sends the key itself, only that there is one.
+function describeSecure(s: any): string {
+  if (!s?.enable) return ''
+  // An empty list is what frps defaults to: link, http and line.
+  const methods: string[] =
+    Array.isArray(s.methods) && s.methods.length > 0
+      ? s.methods
+      : ['link', 'http', 'line']
+  const hours = (s.unlockSeconds || 43200) / 3600
+  // Every login's title; the keys never leave frps.
+  const titles: string[] = [
+    s.title,
+    ...(Array.isArray(s.credentials) ? s.credentials.map((c: any) => c?.title) : []),
+  ].filter(Boolean)
+  const parts = [
+    titles.length > 1
+      ? `${titles.length} logins (${titles.map((t) => `"${t}"`).join(', ')})`
+      : `title "${s.title}"`,
+    methods.map((m) => SECURE_METHOD_LABELS[m] || m).join(', '),
+    `unlock ${Number.isInteger(hours) ? hours : hours.toFixed(1)}h`,
+  ]
+  if (s.allowIPs?.length) parts.push(`${s.allowIPs.length} allowed IP(s)`)
+  if (s.trustedIPs?.length) parts.push(`${s.trustedIPs.length} trusted IP(s)`)
+  return parts.join(' · ')
 }
 
 class TCPProxy extends BaseProxy {

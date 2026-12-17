@@ -15,9 +15,11 @@
 package firewall
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -55,7 +57,7 @@ func TestMatchPort(t *testing.T) {
 		{"6000", 6000, true},
 		{"6000", 6001, false},
 
-		// range, including the low ports the user asked about
+		// range, including the low ports
 		{"0-10", 0, true},
 		{"0-10", 10, true},
 		{"0-10", 11, false},
@@ -84,9 +86,9 @@ func TestMatchPort(t *testing.T) {
 	}
 }
 
-// matchPortSpec asks of a spec what Allow asks of a rule, without going through
-// a whole firewall to do it. Allow matches against the compiled form, so the
-// test compiles too rather than checking a second implementation.
+// matchPortSpec asks of a spec what a decision asks of a rule, without going
+// through a whole firewall to do it. Decisions match against the compiled form,
+// so the test compiles too rather than checking a second implementation.
 func matchPortSpec(spec string, port int) bool {
 	ranges, anyPort := compilePorts(spec)
 	return anyPort || matchRanges(ranges, port)
@@ -178,6 +180,34 @@ func TestAllowDefaultPolicy(t *testing.T) {
 	}
 	if ok, _ := f.Allow("10.0.0.1:1", 6000); ok {
 		t.Error("default deny should block an unmatched connection")
+	}
+}
+
+// A default that is neither word is read as deny - a typo in a hand-edited file
+// must not open the server - and the API is told rather than left to find out.
+func TestUnknownDefaultPolicyIsDeny(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "fw.json")
+	if err := os.WriteFile(path, []byte(`{"enabled":true,"default":"denyy","rules":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := New(path)
+	if err != nil {
+		t.Fatalf("new firewall: %v", err)
+	}
+	if ok, _ := f.Allow("10.0.0.1:1", 6000); ok {
+		t.Error("an unrecognized default policy let a connection through")
+	}
+	if got := f.Snapshot().Default; got != "deny" {
+		t.Errorf("default reads back as %q, want deny", got)
+	}
+
+	for _, s := range []string{"", "allow", "Deny", " ALLOW "} {
+		if err := ValidateDefault(s); err != nil {
+			t.Errorf("ValidateDefault(%q) = %v, want nil", s, err)
+		}
+	}
+	if err := ValidateDefault("block"); err == nil {
+		t.Error("ValidateDefault accepted a policy that is neither allow nor deny")
 	}
 }
 
@@ -290,6 +320,61 @@ func TestPortSwitchesSurviveReload(t *testing.T) {
 	}
 }
 
+// The state file production servers carry - written by a build that had the
+// anti-attacker and the trusted flag - still loads, keeps everything that is
+// access control, and loses the rest the next time it is saved.
+func TestStateFileFromOlderBuildLoads(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "fw.json")
+	old := `{
+  "enabled": true,
+  "controlPort": true,
+  "webPort": true,
+  "default": "allow",
+  "rules": [{"id": "f3edced3", "action": "allow", "cidr": "198.51.100.7", "port": "all", "note": "Main FRPS", "trusted": true}],
+  "provider": {"mode": "frpcontrol", "frpControlURL": "https://provider.invalid:7002/", "frpControlAPIKey": "k",
+               "method": "GET", "blockedPath": "results.0.blacklisted", "reasonPath": "results.0.reason",
+               "cacheTTLSec": 300, "timeoutMs": 800, "failOpen": false, "insecureTLS": true},
+  "antiAttacker": {"enabled": true, "tcp": {"enabled": true, "maxPerWindow": 4}},
+  "kernelBan": {"enabled": true, "backend": "auto"}
+}`
+	if err := os.WriteFile(path, []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	f, err := New(path)
+	if err != nil {
+		t.Fatalf("an older state file did not load: %v", err)
+	}
+	got := f.Snapshot()
+	if !got.Enabled || !got.ControlPort || !got.WebPort || got.Default != "allow" {
+		t.Errorf("switches read back wrong: %+v", got)
+	}
+	if len(got.Rules) != 1 || got.Rules[0].CIDR != "198.51.100.7" || got.Rules[0].Note != "Main FRPS" {
+		t.Errorf("rules read back wrong: %+v", got.Rules)
+	}
+	if p := got.Provider; p.Mode != "frpcontrol" || p.FRPControlAPIKey != "k" || !p.InsecureTLS || p.CacheTTLSec != 300 {
+		t.Errorf("provider read back wrong: %+v", p)
+	}
+
+	// New saves what it loaded; what it saved must not carry the removed layers.
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved map[string]any
+	if err := json.Unmarshal(b, &saved); err != nil {
+		t.Fatalf("saved file is not json: %v", err)
+	}
+	for _, gone := range []string{"antiAttacker", "kernelBan"} {
+		if _, ok := saved[gone]; ok {
+			t.Errorf("saved file still carries %q", gone)
+		}
+	}
+	if strings.Contains(string(b), "trusted") {
+		t.Error("saved file still carries the trusted flag")
+	}
+}
+
 func TestAllowIPv6AndCIDR(t *testing.T) {
 	f := newTestFirewall(t, []Rule{
 		{ID: "v6", Action: "deny", CIDR: "2001:db8::/32", Port: "6000"},
@@ -385,7 +470,7 @@ func TestRulesLoadedFromDiskStillMatch(t *testing.T) {
 func TestAllowSkipsProviderForItsOwnCall(t *testing.T) {
 	var queries atomic.Int64
 	// Stands in for the panel published through frps: answering means frps has
-	// dialed its own port, so Allow runs again for that connection.
+	// dialed its own port, so a decision runs again for that connection.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		queries.Add(1)
 		_, _ = w.Write([]byte(`{"results":[{"blacklisted":false}]}`))
@@ -395,7 +480,7 @@ func TestAllowSkipsProviderForItsOwnCall(t *testing.T) {
 	port := mustPort(t, srv.URL)
 	f := newTestFirewall(t, nil)
 	if err := f.SetConfig(Config{Enabled: true, Default: "allow", Provider: ProviderConfig{
-		Mode: "frpcontrol", FRPControlURL: srv.URL, FRPControlAPIKey: "k",
+		Mode: "frpcontrol", FRPControlURL: srv.URL, FRPControlAPIKey: "k", Blocking: true,
 		TimeoutMs: 500, CacheTTLSec: 60,
 	}}); err != nil {
 		t.Fatalf("set config: %v", err)
@@ -470,7 +555,7 @@ func TestBlankProviderReasonFallsBackToPlainReputation(t *testing.T) {
 
 	f := newTestFirewall(t, nil)
 	if err := f.SetConfig(Config{Enabled: true, Default: "allow", Provider: ProviderConfig{
-		Mode: "frpcontrol", FRPControlURL: srv.URL, FRPControlAPIKey: "k",
+		Mode: "frpcontrol", FRPControlURL: srv.URL, FRPControlAPIKey: "k", Blocking: true,
 	}}); err != nil {
 		t.Fatal(err)
 	}
@@ -524,7 +609,7 @@ func TestProviderReasonReachesTheVerdict(t *testing.T) {
 
 			f := newTestFirewall(t, nil)
 			if err := f.SetConfig(Config{Enabled: true, Default: "allow", Provider: ProviderConfig{
-				Mode: "frpcontrol", FRPControlURL: srv.URL, FRPControlAPIKey: "k",
+				Mode: "frpcontrol", FRPControlURL: srv.URL, FRPControlAPIKey: "k", Blocking: true,
 			}}); err != nil {
 				t.Fatalf("set config: %v", err)
 			}
@@ -545,7 +630,7 @@ func TestProviderReasonReachesTheVerdict(t *testing.T) {
 func TestSelfProviderNotSetForRemoteHost(t *testing.T) {
 	f := newTestFirewall(t, nil)
 	if err := f.SetConfig(Config{Enabled: true, Default: "allow", Provider: ProviderConfig{
-		Mode: "frpcontrol", FRPControlURL: "https://example.invalid:7002", FRPControlAPIKey: "k",
+		Mode: "frpcontrol", FRPControlURL: "https://example.invalid:7002", FRPControlAPIKey: "k", Blocking: true,
 	}}); err != nil {
 		t.Fatalf("set config: %v", err)
 	}
@@ -568,7 +653,7 @@ func TestCheckExternalCollapsesConcurrentQueries(t *testing.T) {
 
 	f := newTestFirewall(t, nil)
 	if err := f.SetConfig(Config{Enabled: true, Default: "allow", Provider: ProviderConfig{
-		Mode: "frpcontrol", FRPControlURL: srv.URL, FRPControlAPIKey: "k",
+		Mode: "frpcontrol", FRPControlURL: srv.URL, FRPControlAPIKey: "k", Blocking: true,
 		TimeoutMs: 5000, CacheTTLSec: 60,
 	}}); err != nil {
 		t.Fatalf("set config: %v", err)
@@ -579,7 +664,7 @@ func TestCheckExternalCollapsesConcurrentQueries(t *testing.T) {
 	blocked := make([]bool, n)
 	for i := range n {
 		wg.Go(func() {
-			blocked[i], _ = f.checkExternal("8.8.8.8", f.provider.effective(), f.client)
+			blocked[i], _ = f.checkExternal("8.8.8.8", f.query, f.client, true)
 		})
 	}
 	time.Sleep(200 * time.Millisecond) // let them all pile onto the same IP
@@ -593,6 +678,31 @@ func TestCheckExternalCollapsesConcurrentQueries(t *testing.T) {
 		if !b {
 			t.Fatalf("waiter %d missed the answer the query produced", i)
 		}
+	}
+}
+
+// Under a deny default the provider has nothing to add - everything it could
+// refuse is refused already - so it is not asked at all.
+func TestDenyDefaultDoesNotAskTheProvider(t *testing.T) {
+	var queries atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		queries.Add(1)
+		_, _ = w.Write([]byte(`{"results":[{"blacklisted":false}]}`))
+	}))
+	defer srv.Close()
+
+	f := newTestFirewall(t, nil)
+	if err := f.SetConfig(Config{Enabled: true, Default: "deny", Provider: ProviderConfig{
+		Mode: "frpcontrol", FRPControlURL: srv.URL, FRPControlAPIKey: "k", Blocking: true,
+	}}); err != nil {
+		t.Fatalf("set config: %v", err)
+	}
+
+	if ok, reason := f.Allow("8.8.8.8:1234", 6000); ok || reason != "default deny" {
+		t.Fatalf("got %v %q, want a refusal by the default policy", ok, reason)
+	}
+	if got := queries.Load(); got != 0 {
+		t.Fatalf("the provider was asked %d times under a deny default", got)
 	}
 }
 

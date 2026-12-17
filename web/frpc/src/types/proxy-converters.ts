@@ -1,6 +1,12 @@
 import type { ProxyType, VisitorType } from './constants'
 import type { ProxyFormData, VisitorFormData } from './proxy-form'
-import { createDefaultProxyForm, createDefaultVisitorForm } from './proxy-form'
+import {
+  SECURE_PROXY_TYPES,
+  createDefaultProxyForm,
+  createDefaultVisitorForm,
+  secureLineApplies,
+  visitorSupportsPlugin,
+} from './proxy-form'
 import type { ProxyDefinition, VisitorDefinition } from './proxy-store'
 
 // ========================================
@@ -94,6 +100,15 @@ export function formToStoreProxy(form: ProxyFormData): ProxyDefinition {
     block.annotations = Object.fromEntries(
       form.annotations.map((a) => [a.key, a.value]),
     )
+  }
+
+  // Secure access. Written while switched off too, as long as a title or key
+  // is set, so turning it off and on again does not lose them.
+  if (
+    SECURE_PROXY_TYPES.includes(form.type) &&
+    (form.secureEnable || form.secureTitle || form.secureKey)
+  ) {
+    block.secure = secureFormToStore(form)
   }
 
   // Type-specific fields
@@ -208,6 +223,76 @@ export function formToStoreProxy(form: ProxyFormData): ProxyDefinition {
   )
 }
 
+// secureMethodsToStore turns the switches into secure.methods, or undefined when
+// nothing needs writing. frps reads an empty list as link, header, form, json
+// and line - the first version's methods - so that choice is left out, and
+// header, form and json together are written as "http", which an frps from
+// before the newer methods understands too. The form refuses to save a secure
+// proxy with no way in at all.
+function secureMethodsToStore(form: ProxyFormData): string[] | undefined {
+  const lineApplies = secureLineApplies(form.type)
+  const line = form.secureMethodLine && lineApplies
+  const allHTTP =
+    form.secureMethodHeader && form.secureMethodForm && form.secureMethodJSON
+  const isDefault =
+    form.secureMethodLink &&
+    allHTTP &&
+    (line || !lineApplies) &&
+    !form.secureMethodBasic &&
+    !form.secureMethodBearer
+  if (isDefault) return undefined
+
+  const methods: string[] = []
+  if (form.secureMethodLink) methods.push('link')
+  if (form.secureMethodBasic) methods.push('basic')
+  if (allHTTP) {
+    methods.push('http')
+  } else {
+    if (form.secureMethodHeader) methods.push('header')
+    if (form.secureMethodForm) methods.push('form')
+    if (form.secureMethodJSON) methods.push('json')
+  }
+  if (form.secureMethodBearer) methods.push('bearer')
+  if (line) methods.push('line')
+  return methods.length > 0 ? methods : undefined
+}
+
+function secureFormToStore(form: ProxyFormData): Record<string, any> {
+  const secure: Record<string, any> = {}
+  if (form.secureEnable) secure.enable = true
+  if (form.secureTitle) secure.title = form.secureTitle
+  if (form.secureKey) secure.key = form.secureKey
+  const credentials = form.secureCredentials
+    .filter((c) => c.title || c.key)
+    .map((c) => ({ title: c.title, key: c.key }))
+  if (credentials.length > 0) secure.credentials = credentials
+
+  const methods = secureMethodsToStore(form)
+  if (methods) secure.methods = methods
+
+  if (form.secureUnlockSeconds > 0) {
+    secure.unlockSeconds = form.secureUnlockSeconds
+  }
+  const allowIPs = form.secureAllowIPs.filter(Boolean)
+  if (allowIPs.length > 0) secure.allowIPs = allowIPs
+  const trustedIPs = form.secureTrustedIPs.filter(Boolean)
+  if (trustedIPs.length > 0) secure.trustedIPs = trustedIPs
+
+  const antiSpam: Record<string, number> = {}
+  if (form.secureMaxFailures != null) {
+    antiSpam.maxFailures = form.secureMaxFailures
+  }
+  if (form.secureMaxAttemptsPerMinute != null) {
+    antiSpam.maxAttemptsPerMinute = form.secureMaxAttemptsPerMinute
+  }
+  if (form.secureBanSeconds != null) {
+    antiSpam.banSeconds = form.secureBanSeconds
+  }
+  if (Object.keys(antiSpam).length > 0) secure.antiSpam = antiSpam
+
+  return secure
+}
+
 export function formToStoreVisitor(form: VisitorFormData): VisitorDefinition {
   const block: Record<string, any> = {}
 
@@ -231,10 +316,10 @@ export function formToStoreVisitor(form: VisitorFormData): VisitorDefinition {
     block.bindPort = form.bindPort
   }
 
-  if (form.pluginType) {
+  if (form.pluginType === 'virtual_net' && visitorSupportsPlugin(form.type)) {
     block.plugin = {
-      type: form.pluginType,
-      ...form.pluginConfig,
+      type: 'virtual_net',
+      destinationIP: form.pluginDestinationIP.trim(),
     }
   }
 
@@ -535,6 +620,37 @@ export function storeProxyToForm(config: ProxyDefinition): ProxyFormData {
   form.natTraversalDisableAssistedAddrs =
     c.natTraversal?.disableAssistedAddrs || false
 
+  // Secure access
+  if (c.secure) {
+    const s = c.secure
+    form.secureEnable = s.enable === true
+    form.secureTitle = s.title || ''
+    form.secureKey = s.key || ''
+    form.secureCredentials = Array.isArray(s.credentials)
+      ? s.credentials.map((c: any) => ({ title: c?.title || '', key: c?.key || '' }))
+      : []
+    // An empty list means the first version's methods, and "http" is header,
+    // form and json together.
+    const methods: string[] =
+      Array.isArray(s.methods) && s.methods.length > 0
+        ? s.methods
+        : ['link', 'http', 'line']
+    const has = (m: string) => methods.includes(m)
+    form.secureMethodLink = has('link')
+    form.secureMethodBasic = has('basic')
+    form.secureMethodHeader = has('header') || has('http')
+    form.secureMethodForm = has('form') || has('http')
+    form.secureMethodJSON = has('json') || has('http')
+    form.secureMethodBearer = has('bearer')
+    form.secureMethodLine = has('line')
+    form.secureUnlockSeconds = s.unlockSeconds || 0
+    form.secureAllowIPs = Array.isArray(s.allowIPs) ? s.allowIPs : []
+    form.secureTrustedIPs = Array.isArray(s.trustedIPs) ? s.trustedIPs : []
+    form.secureMaxFailures = s.antiSpam?.maxFailures
+    form.secureMaxAttemptsPerMinute = s.antiSpam?.maxAttemptsPerMinute
+    form.secureBanSeconds = s.antiSpam?.banSeconds
+  }
+
   return form
 }
 
@@ -561,11 +677,10 @@ export function storeVisitorToForm(
   form.bindAddr = c.bindAddr || '127.0.0.1'
   form.bindPort = c.bindPort
 
-  // Plugin (visitor plugin, e.g. virtual_net)
-  if (c.plugin?.type) {
-    form.pluginType = c.plugin.type
-    form.pluginConfig = { ...c.plugin }
-    delete form.pluginConfig.type
+  // Visitor plugin (only on the types whose runtime starts it)
+  if (c.plugin?.type === 'virtual_net' && visitorSupportsPlugin(form.type)) {
+    form.pluginType = 'virtual_net'
+    form.pluginDestinationIP = c.plugin.destinationIP || ''
   }
 
   // XTCP specific

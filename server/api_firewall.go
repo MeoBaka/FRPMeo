@@ -18,46 +18,84 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 
 	"github.com/fatedier/frp/server/firewall"
 )
 
-// GET /api/firewall - current firewall config (enabled, default, rules, provider).
+// GET /api/firewall - current firewall config (enabled, port switches, default,
+// rules, provider).
 func (svr *Service) apiFirewallGet(w http.ResponseWriter, _ *http.Request) {
 	apiWriteJSON(w, http.StatusOK, svr.rc.Firewall.Snapshot())
 }
 
-// PUT /api/firewall - replace enabled/controlPort/default/rules/provider.
+// PUT /api/firewall - replace the whole config.
 func (svr *Service) apiFirewallPut(w http.ResponseWriter, r *http.Request) {
 	var body firewall.Config
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		apiWriteJSON(w, http.StatusBadRequest, map[string]string{"error": "bad json"})
 		return
 	}
-	for i := range body.Rules {
-		a := strings.ToLower(body.Rules[i].Action)
-		if a != "allow" && a != "deny" {
-			apiWriteJSON(w, http.StatusBadRequest, map[string]string{"error": "rule action must be allow or deny"})
-			return
-		}
-		body.Rules[i].Action = a
-		// Reject a bad port spec here rather than let it sit in a rule that
-		// silently never matches.
-		if err := firewall.ParsePortSpec(body.Rules[i].Port); err != nil {
-			apiWriteJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-			return
-		}
-		if body.Rules[i].ID == "" {
-			body.Rules[i].ID = fwRandID()
-		}
+	if err := validateFirewallConfig(&body); err != nil {
+		apiWriteJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
 	}
 	if err := svr.rc.Firewall.SetConfig(body); err != nil {
 		apiWriteJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
 	apiWriteJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// validateFirewallConfig rejects what would otherwise be quietly reinterpreted:
+// a rule that compiles to matching nothing, a default that reads as deny, a
+// provider mode that reads as off. Each is a setting that silently stops doing
+// what its author meant, so it has to come back as an error while they are
+// still looking at it. Rules missing an id are given one.
+func validateFirewallConfig(c *firewall.Config) error {
+	if err := firewall.ValidateDefault(c.Default); err != nil {
+		return err
+	}
+	switch strings.ToLower(strings.TrimSpace(c.Provider.Mode)) {
+	case "", "off", "frpcontrol", "custom":
+	default:
+		return fmt.Errorf("provider mode must be off, frpcontrol or custom, not %q", c.Provider.Mode)
+	}
+	for i := range c.Rules {
+		a := strings.ToLower(strings.TrimSpace(c.Rules[i].Action))
+		if a != "allow" && a != "deny" {
+			return fmt.Errorf("rule action must be allow or deny, not %q", c.Rules[i].Action)
+		}
+		c.Rules[i].Action = a
+		if err := firewall.ParsePortSpec(c.Rules[i].Port); err != nil {
+			return err
+		}
+		if err := firewall.ValidateRuleTarget(c.Rules[i].CIDR); err != nil {
+			return err
+		}
+		if c.Rules[i].ID == "" {
+			c.Rules[i].ID = fwRandID()
+		}
+	}
+	return nil
+}
+
+// GET /api/firewall/domains - what each domain named by a rule resolves to.
+//
+// A rule naming a name is only as good as its last lookup, and one that has
+// been failing for a day is still matching whatever it resolved to yesterday.
+// That is the right behavior - see domainResolver.refresh - but it has to be
+// visible, or a rule quietly stops meaning what it says.
+func (svr *Service) apiFirewallDomainsGet(w http.ResponseWriter, _ *http.Request) {
+	apiWriteJSON(w, http.StatusOK, svr.rc.Firewall.DomainStatus())
+}
+
+// GET /api/firewall/provider - whether the reputation provider is answering,
+// and since when. The one place to see an outage without reading the log.
+func (svr *Service) apiFirewallProviderGet(w http.ResponseWriter, _ *http.Request) {
+	apiWriteJSON(w, http.StatusOK, svr.rc.Firewall.ProviderStatus())
 }
 
 func apiWriteJSON(w http.ResponseWriter, code int, v any) {

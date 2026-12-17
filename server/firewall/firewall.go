@@ -12,39 +12,44 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package firewall is a native access-control layer for frps. A user connection
-// is decided (only when the firewall is enabled) in this order:
+// Package firewall is the access-control layer frps applies to the connections
+// it accepts. With the firewall enabled, a connection is decided in this order:
 //
-//  1. Manual rules - ordered allow/deny by IP/CIDR + destination port (first
-//     match).
-//  2. Reputation provider (optional) - for still-unknown source IPs, ask an
-//     external blacklist API whether the IP is blocked. This can be an
-//     FRPControl service (frps knows its API - you only supply URL + key) or a
-//     fully custom API (configurable URL/method/headers + JSON path). Results
-//     are cached per IP. frps never hosts the blacklist itself.
+//  1. Manual rules - ordered allow/deny by IP, CIDR or domain name and the
+//     frps-side port the connection arrived on (first match wins).
+//  2. Reputation provider (optional) - for a source no rule names, ask an
+//     external blacklist whether it is listed. This can be an FRPControl
+//     service (frps knows its API - you only supply URL + key) or a fully
+//     custom API (configurable URL/method/headers + JSON path). Answers are
+//     cached per address. frps never hosts the blacklist itself.
 //  3. Default policy.
+//
+// User connections to proxies are always checked. The control port - with the
+// kcp, quic and ssh gateway listeners that lead to the same place - and the
+// dashboard are checked only when their own switch is on.
+//
+// It decides who may connect, not how often. Every check here runs after the
+// kernel has accepted the connection, so floods are a job for whatever sits in
+// front of frps: the host firewall or the hosting provider.
 //
 // IPv4, IPv6 and CIDR are supported.
 package firewall
 
 import (
 	"context"
-	"crypto/tls"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/netip"
 	"os"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/fatedier/frp/pkg/util/log"
-	netpkg "github.com/fatedier/frp/pkg/util/net"
 )
 
 // Rule is a manual, ordered allow/deny rule. An empty CIDR or Port matches any.
@@ -56,69 +61,20 @@ import (
 type Rule struct {
 	ID     string `json:"id"`
 	Action string `json:"action"` // "allow" | "deny"
-	CIDR   string `json:"cidr"`   // "1.2.3.0/24", "::1", "1.2.3.4", "" or "*" = any
+	// CIDR is what the rule matches a source against: "1.2.3.0/24", "::1",
+	// "1.2.3.4", a domain name, or "" / "*" for any.
+	//
+	// A domain is resolved in the background and looked up again on an
+	// interval, so a rule can name a connection whose address moves - an office
+	// or a home line on dynamic DNS - and keep meaning the same thing. It works
+	// the same for either action: allow follows the name in, deny follows it
+	// out.
+	CIDR string `json:"cidr"`
 	// Port is a Windows-firewall style spec: "6000", "6000-6010",
 	// "80,443,7000-7010", or "" / "*" / "all" for any port.
 	Port      string `json:"port"`
 	Note      string `json:"note,omitempty"`
 	ExpiresAt int64  `json:"expiresAt,omitempty"` // unix sec, 0 = permanent
-}
-
-// ProviderConfig selects the external blacklist provider frps consults.
-//
-//	mode "off"        -> no external check (manual rules + default only)
-//	mode "frpcontrol" -> query an FRPControl service; only FRPControlURL +
-//	                     FRPControlAPIKey are needed (frps knows the format:
-//	                     POST {url}/api/fw/check {"ips":["<ip>"]} with X-API-Key,
-//	                     reading results.0.blacklisted).
-//	mode "custom"     -> query any API using URL/Method/Body/Headers/BlockedPath.
-type ProviderConfig struct {
-	Mode string `json:"mode"`
-
-	// frpcontrol mode
-	FRPControlURL    string `json:"frpControlURL,omitempty"`
-	FRPControlAPIKey string `json:"frpControlAPIKey,omitempty"`
-
-	// custom mode ("{ip}" is substituted in URL / Body / BlockedPath)
-	URL         string            `json:"url,omitempty"`
-	Method      string            `json:"method,omitempty"` // GET (default) | POST
-	Body        string            `json:"body,omitempty"`
-	Headers     map[string]string `json:"headers,omitempty"`
-	BlockedPath string            `json:"blockedPath,omitempty"` // e.g. results.0.blacklisted
-	// ReasonPath optionally points at a string the provider returns to say why
-	// an IP is blocked, e.g. results.0.reason. It only reaches the log, so a
-	// provider that does not answer with one costs nothing: the rejection is
-	// still reported, just as a bare "reputation".
-	ReasonPath string `json:"reasonPath,omitempty"`
-
-	// common
-	CacheTTLSec int  `json:"cacheTTLSec,omitempty"` // per-ip cache (default 300)
-	TimeoutMs   int  `json:"timeoutMs,omitempty"`   // request timeout (default 800)
-	FailOpen    bool `json:"failOpen"`              // on error: allow (true) or block (false)
-	InsecureTLS bool `json:"insecureTLS,omitempty"` // skip TLS verify (self-signed)
-}
-
-// effective resolves frpcontrol into a concrete custom request.
-func (p ProviderConfig) effective() ProviderConfig {
-	if p.Mode != "frpcontrol" {
-		return p
-	}
-	return ProviderConfig{
-		Mode:        "custom",
-		URL:         strings.TrimRight(p.FRPControlURL, "/") + "/api/fw/check",
-		Method:      "POST",
-		Body:        `{"ips":["{ip}"]}`,
-		Headers:     map[string]string{"X-API-Key": p.FRPControlAPIKey},
-		BlockedPath: "results.0.blacklisted",
-		// Read alongside the verdict when the service returns it. Absent, the
-		// rejection reads as a plain "reputation" - no configuration needed
-		// either way.
-		ReasonPath:  "results.0.reason",
-		CacheTTLSec: p.CacheTTLSec,
-		TimeoutMs:   p.TimeoutMs,
-		FailOpen:    p.FailOpen,
-		InsecureTLS: p.InsecureTLS,
-	}
 }
 
 // compiledRule is a Rule with its CIDR and port spec already parsed.
@@ -133,14 +89,17 @@ type compiledRule struct {
 	allow   bool
 	anyCIDR bool
 	prefix  netip.Prefix
+	// host is set when the target is a domain rather than an address, in which
+	// case prefix is unused and matching asks the resolver instead.
+	host    string
 	anyPort bool
 	ports   []portRange
-	// reason is what Allow reports when this rule decides, built here so that
-	// deciding does not have to build a string.
+	// reason is what a decision reports when this rule makes it, built here so
+	// that deciding does not have to build a string.
 	reason string
-	// never marks a CIDR that does not parse. Such a rule matches nothing,
-	// which is what the old string matcher did with it as well: a rule that
-	// visibly does nothing beats a deny that quietly widens to everything.
+	// never marks a CIDR that does not parse. Such a rule matches nothing: a
+	// rule that visibly does nothing beats a deny that quietly widens to
+	// everything.
 	never bool
 }
 
@@ -195,7 +154,13 @@ func compileRule(r Rule, index int) compiledRule {
 	default:
 		addr, err := netip.ParseAddr(cidr)
 		if err != nil {
-			c.never = true
+			// Not an address, so it may be a name. A name that is not plausible
+			// either leaves host empty and never set, which is the same answer
+			// a malformed CIDR gets: a rule that visibly does nothing beats one
+			// that quietly widens.
+			if c.host = normalizeDomain(cidr); c.host == "" {
+				c.never = true
+			}
 			break
 		}
 		addr = addr.Unmap()
@@ -206,9 +171,19 @@ func compileRule(r Rule, index int) compiledRule {
 	return c
 }
 
+// ruleHosts is every domain the rules name, for the resolver to keep current.
+func ruleHosts(rules []compiledRule) []string {
+	out := make([]string, 0, len(rules))
+	for i := range rules {
+		if h := rules[i].host; h != "" {
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
 // compilePorts reads a port spec into the ranges it names. A malformed entry is
-// dropped rather than widened, so a spec naming nothing valid matches nothing -
-// see matchPort's old contract, which this keeps.
+// dropped rather than widened, so a spec naming nothing valid matches nothing.
 func compilePorts(spec string) (ranges []portRange, anyPort bool) {
 	spec = strings.TrimSpace(spec)
 	if spec == "" || spec == "*" || strings.EqualFold(spec, "all") {
@@ -222,14 +197,28 @@ func compilePorts(spec string) (ranges []portRange, anyPort bool) {
 	return ranges, false
 }
 
-func (c *compiledRule) match(ip netip.Addr, port int) bool {
-	if c.never {
-		return false
-	}
-	if !c.anyCIDR && (!ip.IsValid() || !c.prefix.Contains(ip)) {
+func (c *compiledRule) match(ip netip.Addr, port int, res *domainResolver) bool {
+	if !c.matchSource(ip, res) {
 		return false
 	}
 	return c.anyPort || matchRanges(c.ports, port)
+}
+
+// matchSource is the half of match that looks only at where the connection came
+// from.
+func (c *compiledRule) matchSource(ip netip.Addr, res *domainResolver) bool {
+	switch {
+	case c.never:
+		return false
+	case c.anyCIDR:
+		return true
+	case !ip.IsValid():
+		return false
+	case c.host != "":
+		return res.has(c.host, ip)
+	default:
+		return c.prefix.Contains(ip)
+	}
 }
 
 func matchRanges(ranges []portRange, port int) bool {
@@ -251,13 +240,17 @@ func plainRules(rules []compiledRule) []Rule {
 	return out
 }
 
+// state is the file format. A file written by a build that still had the
+// anti-attacker may carry its sections; they are ignored, and dropped the next
+// time the file is saved.
 type state struct {
-	Enabled     *bool          `json:"enabled,omitempty"` // nil = enabled
-	ControlPort bool           `json:"controlPort"`
-	WebPort     bool           `json:"webPort"`
-	Default     string         `json:"default"`
-	Rules       []Rule         `json:"rules"`
-	Provider    ProviderConfig `json:"provider"`
+	Enabled          *bool          `json:"enabled,omitempty"` // nil = enabled
+	ControlPort      bool           `json:"controlPort"`
+	WebPort          bool           `json:"webPort"`
+	Default          string         `json:"default"`
+	Rules            []Rule         `json:"rules"`
+	Provider         ProviderConfig `json:"provider"`
+	DomainRefreshSec int            `json:"domainRefreshSec,omitempty"`
 }
 
 // Config is the whole of what the firewall is told, and the whole of what it
@@ -266,23 +259,21 @@ type state struct {
 // turn a protected port into an open one without the compiler noticing.
 type Config struct {
 	Enabled bool `json:"enabled"`
-	// ControlPort also covers the ssh tunnel gateway: both are how a client
-	// reaches frps, both lock every client out if a deny default reaches them,
-	// so both answer to one switch.
+	// ControlPort also covers the kcp, quic and ssh gateway listeners: all of
+	// them are how a client reaches frps, and all of them lock every client
+	// out if a deny default reaches them, so they answer to one switch.
 	ControlPort bool `json:"controlPort"`
-	// WebPort protects the dashboard. Off by default, and deliberately so: the
-	// dashboard is where these rules are written, and a rule that shuts it can
-	// only be undone by editing the state file on the host and restarting.
+	// WebPort protects the dashboard and the metrics server. Off by default, and
+	// deliberately so: the dashboard is where these rules are written, and a rule
+	// that shuts it can only be undone by editing the state file on the host and
+	// restarting.
 	WebPort  bool           `json:"webPort"`
 	Default  string         `json:"default"`
 	Rules    []Rule         `json:"rules"`
 	Provider ProviderConfig `json:"provider"`
-}
-
-type repEntry struct {
-	blocked bool
-	reason  string
-	exp     int64
+	// DomainRefreshSec is how often a rule that names a domain looks the name
+	// up again. Zero uses defaultDomainRefreshSec.
+	DomainRefreshSec int `json:"domainRefreshSec,omitempty"`
 }
 
 // Firewall holds live state and persists it to a JSON file.
@@ -297,62 +288,124 @@ type Firewall struct {
 	def         string
 	rules       []compiledRule
 	provider    ProviderConfig
-	client      *http.Client
+	// query is provider resolved into the request a lookup makes, or mode
+	// "off". Built when the config changes, never per connection.
+	query  ProviderConfig
+	client *http.Client
 
-	// selfProviderPort is set when the provider URL points back at this frps,
-	// e.g. the panel is only reachable through a tunnel frps itself serves.
+	// selfProviderPort is set when the provider URL points back at this host,
+	// e.g. the provider is only reachable through a proxy frps itself serves.
 	// Asking the provider then means dialing our own public port, which is a
 	// new user connection, which asks the provider again - so the provider
 	// step is skipped for our own calls. 0 when the provider is elsewhere.
-	// See resolveSelfProvider.
+	// See selfProvider.
 	selfProviderPort int
 	// localIPs are this host's own addresses, resolved when the config is set
 	// rather than per connection.
 	localIPs map[string]bool
 
+	// The reputation cache: what the provider last said about each source.
+	// See checkExternal.
 	repMu       sync.Mutex
 	repCache    map[string]repEntry
 	repInFlight map[string]chan struct{}
+	// repGen counts cache resets, so a lookup started under one provider does
+	// not land its answer in the cache kept for the next.
+	repGen uint64
+	// lookups bounds how many provider queries run at once.
+	lookups chan struct{}
+
+	healthMu sync.Mutex
+	health   providerHealth
+
+	// domains holds what the names used in rules currently resolve to, and
+	// domainRefreshSec is how often it looks again.
+	domains          *domainResolver
+	domainRefreshSec int
+	nowMsFn          func() int64
+
+	// monitors aggregate what each surface decided, so a flood costs a line
+	// every few seconds instead of one per connection.
+	monitors map[Surface]*monitor
 }
 
-// New loads firewall state from path and starts a background expiry sweeper.
+// New loads firewall state from path and starts the background work: expiring
+// rules, refreshing the domains rules name, and reporting decisions.
 func New(path string) (*Firewall, error) {
 	f := &Firewall{
 		path:        path,
 		nowFn:       func() int64 { return time.Now().Unix() },
+		nowMsFn:     func() int64 { return time.Now().UnixMilli() },
 		enabled:     true,
 		def:         "allow",
 		repCache:    make(map[string]repEntry),
 		repInFlight: make(map[string]chan struct{}),
+		lookups:     make(chan struct{}, maxConcurrentLookups),
+		monitors:    make(map[Surface]*monitor, len(surfaces)),
 	}
+	f.domains = newDomainResolver(f.nowMsFn)
+	for _, s := range surfaces {
+		f.monitors[s] = newMonitor(string(s))
+	}
+
 	b, err := os.ReadFile(path)
 	switch {
 	case err == nil:
 		var s state
 		if err := json.Unmarshal(b, &s); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%s: %v", path, err)
 		}
 		f.enabled = s.Enabled == nil || *s.Enabled
 		f.controlPort = s.ControlPort
 		f.webPort = s.WebPort
-		f.def = orDefault(strings.ToLower(s.Default), "allow")
+		if f.def = normalizeDefault(s.Default); !validDefault(s.Default) {
+			log.Warnf("[FW] %s: default policy %q is neither allow nor deny, using deny", path, s.Default)
+		}
 		f.rules = compileRules(s.Rules)
-		f.provider = s.Provider
+		f.provider = normalizeProvider(s.Provider)
+		f.domainRefreshSec = s.DomainRefreshSec
 	case os.IsNotExist(err):
+		f.provider = normalizeProvider(ProviderConfig{})
 	default:
 		return nil, err
 	}
-	if f.provider.Mode == "" {
-		f.provider.Mode = "off"
+
+	query := f.provider.query()
+	selfPort, local := selfProvider(query)
+
+	if selfPort != 0 {
+		logSelfProvider(selfPort)
 	}
+
 	f.mu.Lock()
-	f.pruneLocked()
+	f.query = query
+	f.selfProviderPort, f.localIPs = selfPort, local
 	f.buildClientLocked()
+	f.pruneLocked()
+	f.domains.setHosts(ruleHosts(f.rules), f.domainRefreshSec)
 	_ = f.saveLocked()
 	f.mu.Unlock()
 
+	// Resolved once before serving rather than on the first tick. A rule naming
+	// a domain decides nothing until the name has an address behind it, and the
+	// first client to arrive is exactly who an allow rule was written for.
+	f.domains.refresh(context.Background())
+
 	go f.sweep()
+	go f.refreshDomains()
+	go f.reportSurfaces()
 	return f, nil
+}
+
+// refreshDomains keeps the names used in rules current. It wakes often and does
+// nothing most of the time - what is due is decided per name against the
+// configured interval, so a config change takes effect without restarting this.
+func (f *Firewall) refreshDomains() {
+	t := time.NewTicker(domainTickSec * time.Second)
+	defer t.Stop()
+	for range t.C {
+		f.domains.refresh(context.Background())
+	}
 }
 
 func (f *Firewall) sweep() {
@@ -364,14 +417,25 @@ func (f *Firewall) sweep() {
 			_ = f.saveLocked()
 		}
 		f.mu.Unlock()
+		f.pruneReputation()
 	}
 }
 
-// AllowControl decides whether an frpc client may connect to the frps control
-// port at all (checked on accept, before login). It is opt-in via the
-// controlPort toggle: protecting the control port with a deny-by-default policy
-// locks out every client, so existing setups keep the old behavior until asked.
-// port is the control port itself, so a rule can name it like any other.
+// AllowControl decides whether a client may connect to the frps control port -
+// or to the kcp, quic or ssh gateway listener - at all, checked on accept and
+// so before login. port is the port it arrived on, so a rule can name it like
+// any other.
+//
+// Opt-in via the controlPort toggle: protecting the control port with a
+// deny-by-default policy locks out every client, so existing setups keep the
+// old behavior until asked.
+//
+// Unlike a proxy, the control port never refuses anyone because the reputation
+// provider cannot be reached, and never waits for it. The provider is often
+// published through one of the very clients this port serves; refusing clients
+// while it is down would keep it down for good, since the client carrying it
+// could not log back in, and every other client would follow as its cached
+// answer ran out. See checkExternal.
 func (f *Firewall) AllowControl(remoteAddr string, port int) (bool, string) {
 	f.mu.RLock()
 	on := f.enabled && f.controlPort
@@ -379,17 +443,19 @@ func (f *Firewall) AllowControl(remoteAddr string, port int) (bool, string) {
 	if !on {
 		return true, "control port not protected"
 	}
-	return f.Allow(remoteAddr, port)
+	return f.decide(remoteAddr, port, false)
 }
 
-// AllowWeb decides whether a peer may reach the dashboard, checked on accept
-// and so before the TLS handshake - a scanner speaking to the wrong protocol
-// never gets far enough to be told so.
+// AllowWeb decides whether a peer may reach the dashboard or the metrics
+// server, checked on accept and so before the TLS handshake - a scanner speaking
+// to the wrong protocol never gets far enough to be told so.
 //
 // Opt-in via the webPort toggle, and for a sharper reason than the control
 // port's: the dashboard is where these rules are written. A rule that shuts it
 // can only be undone by editing the state file on the host and restarting, so
-// nobody is given that footgun without asking for it.
+// nobody is given that footgun without asking for it. For the same reason it
+// treats the reputation provider like the control port does: the provider
+// being down is when somebody needs to get in here.
 func (f *Firewall) AllowWeb(remoteAddr string, port int) (bool, string) {
 	f.mu.RLock()
 	on := f.enabled && f.webPort
@@ -397,16 +463,23 @@ func (f *Firewall) AllowWeb(remoteAddr string, port int) (bool, string) {
 	if !on {
 		return true, "web port not protected"
 	}
-	return f.Allow(remoteAddr, port)
+	return f.decide(remoteAddr, port, false)
 }
 
-// Allow decides whether a user connection is permitted. port is the frps-side
-// port the connection arrived on.
+// Allow decides whether a user connection to a proxy is permitted. port is the
+// frps-side port the connection arrived on.
+func (f *Firewall) Allow(remoteAddr string, port int) (bool, string) {
+	return f.decide(remoteAddr, port, true)
+}
+
+// decide runs the rules, the provider and the default policy over one
+// connection. strict says how to treat what the provider cannot tell us - see
+// checkExternal.
 //
 // The reason is never empty, whichever way the decision goes: callers put it
 // straight into a log line, and one that ends at "reason:" would say less than
 // no line at all.
-func (f *Firewall) Allow(remoteAddr string, port int) (bool, string) {
+func (f *Firewall) decide(remoteAddr string, port int, strict bool) (bool, string) {
 	f.mu.RLock()
 	if !f.enabled {
 		f.mu.RUnlock()
@@ -421,196 +494,39 @@ func (f *Firewall) Allow(remoteAddr string, port int) (bool, string) {
 		if r.ExpiresAt != 0 && r.ExpiresAt <= now {
 			continue
 		}
-		if r.match(ip, port) {
+		if r.match(ip, port, f.domains) {
 			allow, reason := r.allow, r.reason
 			f.mu.RUnlock()
 			return allow, reason
 		}
 	}
-	provider := f.provider
+	query := f.query
 	client := f.client
 	def := f.def
 	selfCall := ip.IsValid() && f.isSelfCall(ip, port)
 	f.mu.RUnlock()
 
-	// 2) external reputation provider for unknown IPs. Our own call out to the
-	// provider is exempt: it is the query, not something to run a query on.
-	if (provider.Mode == "frpcontrol" || provider.Mode == "custom") && ip.IsValid() && !selfCall {
-		if blocked, why := f.checkExternal(ip.String(), provider.effective(), client); blocked {
+	// The provider can only refuse. Under a deny default everything it could
+	// answer for is refused anyway, so asking would cost a lookup per unknown
+	// address and change nothing but the wording of the log line.
+	if def != "allow" {
+		return false, "default deny"
+	}
+
+	// 2) external reputation provider for sources no rule names. Our own call
+	// out to the provider is exempt: it is the query, not something to run a
+	// query on.
+	if query.active() && ip.IsValid() && !selfCall {
+		if blocked, why := f.checkExternal(ip.String(), query, client, strict); blocked {
 			if why != "" {
 				return false, "reputation (" + why + ")"
 			}
 			return false, "reputation"
 		}
 	}
+
 	// 3) default policy
-	if def == "allow" {
-		return true, "default allow"
-	}
-	return false, "default deny"
-}
-
-// checkExternal returns whether ip is blocked according to the provider,
-// caching per ip. On error it honors FailOpen (fail-closed = blocked).
-//
-// Lookups for the same IP are collapsed into one query: the cache is only
-// written once an answer comes back, so without this a burst of connections
-// from one unknown IP would all miss and each fire its own request - turning
-// one visitor into a stampede against the provider.
-func (f *Firewall) checkExternal(ipStr string, p ProviderConfig, client *http.Client) (bool, string) {
-	for {
-		now := f.nowFn()
-		f.repMu.Lock()
-		if e, ok := f.repCache[ipStr]; ok && e.exp > now {
-			f.repMu.Unlock()
-			return e.blocked, e.reason
-		}
-		if ch, ok := f.repInFlight[ipStr]; ok {
-			// Someone is already asking about this IP. Wait for their answer
-			// instead of asking again, then re-read the cache.
-			f.repMu.Unlock()
-			<-ch
-			continue
-		}
-		ch := make(chan struct{})
-		f.repInFlight[ipStr] = ch
-		f.repMu.Unlock()
-
-		blocked, reason, err := queryProvider(ipStr, p, client)
-		ttl := int64(p.CacheTTLSec)
-		if ttl <= 0 {
-			ttl = 300
-		}
-		if err != nil {
-			blocked = !p.FailOpen // fail-closed by default
-			reason = "provider unavailable"
-			ttl = 10 // don't hammer a failing provider
-		}
-		f.repMu.Lock()
-		f.repCache[ipStr] = repEntry{blocked: blocked, reason: reason, exp: now + ttl}
-		delete(f.repInFlight, ipStr)
-		f.repMu.Unlock()
-		close(ch) // wakes the waiters, which now find the cache filled
-		return blocked, reason
-	}
-}
-
-// queryProvider asks the provider about one IP and reports its verdict, plus
-// whatever reason it gave for it.
-func queryProvider(ipStr string, p ProviderConfig, client *http.Client) (bool, string, error) {
-	if p.URL == "" || p.BlockedPath == "" {
-		return false, "", errors.New("provider url/blockedPath not set")
-	}
-	method := strings.ToUpper(strings.TrimSpace(p.Method))
-	if method == "" {
-		method = "GET"
-	}
-	url := strings.ReplaceAll(p.URL, "{ip}", ipStr)
-	var body io.Reader
-	if method == "POST" {
-		body = strings.NewReader(strings.ReplaceAll(p.Body, "{ip}", ipStr))
-	}
-	timeout := time.Duration(p.TimeoutMs) * time.Millisecond
-	if timeout <= 0 {
-		timeout = 800 * time.Millisecond
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, method, url, body)
-	if err != nil {
-		return false, "", err
-	}
-	if method == "POST" {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	for k, v := range p.Headers {
-		req.Header.Set(k, v)
-	}
-	if client == nil {
-		client = http.DefaultClient
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return false, "", err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return false, "", fmt.Errorf("provider status %d", resp.StatusCode)
-	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return false, "", err
-	}
-	var data any
-	if err := json.Unmarshal(raw, &data); err != nil {
-		return false, "", err
-	}
-	blocked := truthy(extractPath(data, p.BlockedPath, ipStr))
-	reason := ""
-	if blocked && p.ReasonPath != "" {
-		if s, ok := extractPath(data, p.ReasonPath, ipStr).(string); ok {
-			reason = cleanReason(s)
-		}
-	}
-	return blocked, reason, nil
-}
-
-// cleanReason makes a provider's answer safe to log. The string comes from
-// another service over the network, so it is trimmed to one short line: a
-// newline in it would otherwise let whoever runs that service write log entries
-// of their own choosing into ours.
-func cleanReason(s string) string {
-	const maxReasonLen = 64
-
-	var b strings.Builder
-	for _, r := range strings.TrimSpace(s) {
-		if b.Len() >= maxReasonLen {
-			break
-		}
-		// Anything below space - newline, carriage return, the terminal escapes
-		// that color our own output - becomes a space.
-		if r < ' ' || r == 0x7f {
-			r = ' '
-		}
-		b.WriteRune(r)
-	}
-	return strings.TrimSpace(b.String())
-}
-
-// extractPath walks a dot path (keys + numeric array indices, "{ip}" allowed).
-func extractPath(data any, path, ip string) any {
-	for seg := range strings.SplitSeq(path, ".") {
-		if seg == "" {
-			continue
-		}
-		seg = strings.ReplaceAll(seg, "{ip}", ip)
-		switch v := data.(type) {
-		case map[string]any:
-			data = v[seg]
-		case []any:
-			idx, err := strconv.Atoi(seg)
-			if err != nil || idx < 0 || idx >= len(v) {
-				return nil
-			}
-			data = v[idx]
-		default:
-			return nil
-		}
-	}
-	return data
-}
-
-func truthy(v any) bool {
-	switch x := v.(type) {
-	case bool:
-		return x
-	case float64:
-		return x != 0
-	case string:
-		s := strings.ToLower(x)
-		return s == "true" || s == "1" || s == "yes"
-	}
-	return false
+	return true, "default allow"
 }
 
 // Snapshot returns the current state for the dashboard.
@@ -620,81 +536,55 @@ func (f *Firewall) Snapshot() Config {
 	return Config{
 		Enabled: f.enabled, ControlPort: f.controlPort, WebPort: f.webPort,
 		Default: f.def, Rules: plainRules(f.rules), Provider: f.provider,
+		DomainRefreshSec: f.domainRefreshSec,
 	}
 }
 
+// DomainStatus reports what each domain named by a rule currently resolves to.
+//
+// A name that stopped resolving is still matching its old addresses and nothing
+// else, which is a thing an operator has to be able to see - an allow rule that
+// quietly stopped covering somebody and a deny rule that quietly stopped
+// blocking them are the same failure.
+func (f *Firewall) DomainStatus() []DomainStatus {
+	return f.domains.status()
+}
+
 // SetConfig replaces the whole configuration.
+//
+// The provider's answers are kept across a change that leaves the provider
+// alone. Dropping them would put every source back to having no answer, and in
+// the default asynchronous mode that waves each one through once more - a price
+// nobody should pay for editing a rule.
 func (f *Firewall) SetConfig(c Config) error {
-	def := strings.ToLower(c.Default)
-	if def != "allow" && def != "deny" {
-		def = "allow"
-	}
-	provider := c.Provider
-	if provider.Mode == "" {
-		provider.Mode = "off"
-	}
+	provider := normalizeProvider(c.Provider)
+	query := provider.query()
+	// DNS and interface lookups, so outside the lock: decisions wait on it.
+	selfPort, local := selfProvider(query)
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.enabled = c.Enabled
 	f.controlPort = c.ControlPort
 	f.webPort = c.WebPort
-	f.def = def
+	f.def = normalizeDefault(c.Default)
 	f.rules = compileRules(c.Rules)
-	f.provider = provider
-	f.buildClientLocked()
-	f.repMu.Lock()
-	f.repCache = make(map[string]repEntry)
-	f.repMu.Unlock()
+	if selfPort != 0 && selfPort != f.selfProviderPort {
+		logSelfProvider(selfPort)
+	}
+	f.selfProviderPort, f.localIPs = selfPort, local
+	if !reflect.DeepEqual(f.provider, provider) {
+		f.provider = provider
+		f.query = query
+		f.buildClientLocked()
+		f.resetReputation()
+	}
+	f.domainRefreshSec = c.DomainRefreshSec
+	f.domains.setHosts(ruleHosts(f.rules), f.domainRefreshSec)
 	return f.saveLocked()
 }
 
 // --- internals (call with f.mu held) ---
-
-func (f *Firewall) buildClientLocked() {
-	tr := &http.Transport{}
-	if f.provider.InsecureTLS {
-		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} // #nosec G402 - opt-in for self-signed providers
-	}
-	f.client = &http.Client{Transport: tr}
-	f.resolveSelfProviderLocked()
-}
-
-// resolveSelfProviderLocked works out whether the provider URL resolves back to
-// this machine, and on which port.
-//
-// This is the shape that bites: the panel is published through a proxy on frps,
-// so its URL is one of frps's own public ports. Every provider query then dials
-// that port, which frps sees as a new user connection, which asks the provider
-// again - each answer needing another answer first. Recorded here so Allow can
-// leave our own calls alone.
-//
-// DNS and interface lookups happen here, on config change, never per connection.
-func (f *Firewall) resolveSelfProviderLocked() {
-	f.selfProviderPort = 0
-	f.localIPs = netpkg.LocalAddrSet()
-
-	p := f.provider.effective()
-	if p.Mode == "off" || p.URL == "" {
-		return
-	}
-	port := netpkg.PortIfLocal(strings.ReplaceAll(p.URL, "{ip}", "0.0.0.0"), f.localIPs)
-	if port == 0 {
-		return
-	}
-	f.selfProviderPort = port
-	log.Warnf("firewall: provider URL %q resolves to this host on port %d; "+
-		"connections from this host to that port skip the reputation check, "+
-		"otherwise each check would trigger another one", p.URL, port)
-}
-
-// isSelfCall reports whether a connection is this frps dialing its own provider
-// URL: from one of our addresses, to the port the provider lives on. A remote
-// attacker cannot forge this - completing a TCP handshake from a spoofed local
-// address needs to be on the path already, at which point the host is lost
-// anyway.
-func (f *Firewall) isSelfCall(ip netip.Addr, port int) bool {
-	return f.selfProviderPort != 0 && port == f.selfProviderPort && f.localIPs[ip.String()]
-}
 
 func (f *Firewall) pruneLocked() bool {
 	now := f.nowFn()
@@ -719,6 +609,7 @@ func (f *Firewall) saveLocked() error {
 	s := state{
 		Enabled: &enabled, ControlPort: f.controlPort, WebPort: f.webPort,
 		Default: f.def, Rules: plainRules(f.rules), Provider: f.provider,
+		DomainRefreshSec: f.domainRefreshSec,
 	}
 	if s.Rules == nil {
 		s.Rules = []Rule{}
@@ -736,11 +627,21 @@ func (f *Firewall) saveLocked() error {
 
 // --- helpers ---
 
-func orDefault(s, def string) string {
-	if s == "" {
-		return def
+// validDefault reports whether s names a default policy at all.
+func validDefault(s string) bool {
+	s = strings.TrimSpace(s)
+	return s == "" || strings.EqualFold(s, "allow") || strings.EqualFold(s, "deny")
+}
+
+// normalizeDefault reads a default policy. Blank is allow, the long-standing
+// default; anything that is neither word is deny, so a typo in a hand-edited
+// file errs towards keeping strangers out rather than letting everyone in.
+func normalizeDefault(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" || strings.EqualFold(s, "allow") {
+		return "allow"
 	}
-	return s
+	return "deny"
 }
 
 // parseAddr reads the source address of a connection. netip rather than net.IP:
@@ -803,6 +704,15 @@ func ParsePortSpec(spec string) error {
 		if _, _, ok := parsePortRange(part); !ok {
 			return fmt.Errorf("invalid port %q: want a port, a lo-hi range, or all", strings.TrimSpace(part))
 		}
+	}
+	return nil
+}
+
+// ValidateDefault rejects a default policy that is neither allow nor deny, so
+// the dashboard is told rather than having it quietly read as deny.
+func ValidateDefault(s string) error {
+	if !validDefault(s) {
+		return fmt.Errorf("default policy must be allow or deny, not %q", s)
 	}
 	return nil
 }

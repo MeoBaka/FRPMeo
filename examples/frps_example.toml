@@ -1,5 +1,5 @@
 ###############################################################################
-# frps.toml — SERVER CONFIGURATION FILE (fork MeoBaka/frp, v1.7.40.0.70.0.0 [DEV])
+# frps.toml — SERVER CONFIGURATION FILE (fork MeoBaka/frp, v1.10.87.0.72.1.13 [DEV])
 # Runs on a VPS/machine with a public IP (or an openable port). Reference file
 # with per-line explanations. TOML format.
 ###############################################################################
@@ -12,6 +12,8 @@ bindAddr = "0.0.0.0"
 bindPort = 7000
 
 # UDP port for the KCP protocol (may match bindPort). Omit = disable KCP.
+# Note: KCP clients must dial the specific IP frps answers from, not 0.0.0.0.
+# If frps is multi-homed, set bindAddr to the specific IP, or use QUIC instead.
 # kcpBindPort = 7000
 # UDP port for the QUIC protocol. Omit = disable QUIC.
 # quicBindPort = 7002
@@ -45,7 +47,8 @@ transport.maxPoolCount = 5
 # transport.tcpMuxKeepaliveInterval = 30
 # transport.tcpKeepalive = 7200
 
-# Heartbeat timeout (seconds). Default 90. Negative = disabled.
+# Heartbeat timeout (seconds). Default 90 when tcpMux = false; -1 (disabled) when tcpMux = true.
+# Do not uncomment this while tcpMux is on (the default) — it will kick clients after 90 s.
 # transport.heartbeatTimeout = 90
 
 # TLS: force = true means ONLY accept TLS connections (reject non-TLS clients).

@@ -61,7 +61,7 @@ func (sv *STCPSUDPVisitor) Run() (err error) {
 
 	if sv.cfg.BindPort > 0 {
 		// local TCP listener
-		sv.l, err = net.Listen("tcp", net.JoinHostPort(sv.cfg.BindAddr, strconv.Itoa(sv.cfg.BindPort)))
+		sv.l, err = netpkg.ListenTCP(net.JoinHostPort(sv.cfg.BindAddr, strconv.Itoa(sv.cfg.BindPort)))
 		if err != nil {
 			return
 		}
@@ -125,27 +125,14 @@ func (sv *STCPSUDPVisitor) handleTCPConn(userConn net.Conn) {
 	defer userConn.Close()
 
 	xl.Debugf("get a new stcp+sudp tcp user connection")
-	visitorConn, err := sv.dialRawVisitorConn(sv.cfg.GetBaseConfig())
+	visitorConn, recycleFn, err := sv.dialRelayStream(sv.cfg.GetBaseConfig(), stcpsudpStreamTagTCP)
 	if err != nil {
-		xl.Warnf("dialRawVisitorConn error: %v", err)
-		return
-	}
-	defer visitorConn.Close()
-
-	// tag this stream as TCP before any encryption wrapping
-	if _, err := visitorConn.Write([]byte{stcpsudpStreamTagTCP}); err != nil {
-		xl.Warnf("write tcp stream tag error: %v", err)
-		return
-	}
-
-	remote, recycleFn, err := wrapVisitorConn(visitorConn, sv.cfg.GetBaseConfig())
-	if err != nil {
-		xl.Warnf("wrapVisitorConn error: %v", err)
+		xl.Warnf("dial stcp+sudp tcp stream error: %v", err)
 		return
 	}
 	defer recycleFn()
 
-	libio.Join(userConn, remote)
+	libio.Join(userConn, visitorConn)
 }
 
 // ---------------- UDP path (tag 0x02) — mirrors SUDPVisitor ----------------
@@ -173,7 +160,7 @@ func (sv *STCPSUDPVisitor) udpDispatcher() {
 			return
 		}
 
-		visitorConn, recycleFn, err = sv.getNewUDPVisitorConn()
+		visitorConn, recycleFn, err = sv.dialRelayStream(sv.cfg.GetBaseConfig(), stcpsudpStreamTagUDP)
 		if err != nil {
 			xl.Warnf("newVisitorConn to frps error: %v, try to reconnect", err)
 			continue
@@ -190,24 +177,6 @@ func (sv *STCPSUDPVisitor) udpDispatcher() {
 		default:
 		}
 	}
-}
-
-func (sv *STCPSUDPVisitor) getNewUDPVisitorConn() (net.Conn, func(), error) {
-	rawConn, err := sv.dialRawVisitorConn(sv.cfg.GetBaseConfig())
-	if err != nil {
-		return nil, func() {}, err
-	}
-	// tag this stream as UDP before any encryption wrapping
-	if _, err := rawConn.Write([]byte{stcpsudpStreamTagUDP}); err != nil {
-		rawConn.Close()
-		return nil, func() {}, err
-	}
-	rwc, recycleFn, err := wrapVisitorConn(rawConn, sv.cfg.GetBaseConfig())
-	if err != nil {
-		rawConn.Close()
-		return nil, func() {}, err
-	}
-	return netpkg.WrapReadWriteCloserToConn(rwc, rawConn), recycleFn, nil
 }
 
 func (sv *STCPSUDPVisitor) udpWorker(workConn net.Conn, firstPacket *msg.UDPPacket) {

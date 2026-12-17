@@ -79,8 +79,22 @@ webServer.password = "admin"
 # Admin assets directory. By default, these assets are bundled with frpc.
 # webServer.assetsDir = "./static"
 
+# Deprecated: use metricsServer.pprofEnable for authenticated profiling.
 # Enable golang pprof handlers in admin listener.
 webServer.pprofEnable = false
+
+# Separate health, metrics and optional profiling listener.
+# /metrics serves Go runtime metrics only (no proxy or traffic data).
+# Port 0 disables it. The default address only accepts local connections.
+metricsServer.addr = "127.0.0.1"
+metricsServer.port = 0
+# Credentials and TLS are independent of webServer; /healthz stays anonymous.
+# metricsServer.user = "monitor"
+# metricsServer.password = "change-me"
+# metricsServer.tls.certFile = "metrics.crt"
+# metricsServer.tls.keyFile = "metrics.key"
+# Profiling requires explicit opt-in, uses the above credentials, and excludes cmdline.
+metricsServer.pprofEnable = false
 
 # The maximum amount of time a dial to server will wait for a connect to complete. Default value is 10 seconds.
 # transport.dialServerTimeout = 10
@@ -89,7 +103,7 @@ webServer.pprofEnable = false
 # If negative, keep-alive probes are disabled.
 # transport.dialServerKeepalive = 7200
 
-# connections will be established in advance, default value is zero
+# connections will be established in advance, default value is 1 (this fork). Set to 0 to disable.
 transport.poolCount = 5
 
 # If tcp stream multiplexing is used, default is true, it must be same with frps
@@ -131,14 +145,20 @@ transport.tls.enable = true
 # transport.tls.trustedCaFile = "ca.crt"
 # transport.tls.serverName = "example.com"
 
+# If useSystemCa is true, frpc verifies the server certificate using system CAs.
+# If trustedCaFile is also set, its CA certificates are added to the system CA pool.
+# Only supported in frpc transport.tls; requires tls.enable = true unless protocol is wss.
+# CA loading or certificate verification failures cause the connection to fail.
+# transport.tls.useSystemCa = false
+
 # If the disableCustomTLSFirstByte is set to false, frpc will establish a connection with frps using the
 # first custom byte when tls is enabled.
 # Since v0.50.0, the default value has been changed to true, and the first custom byte is disabled by default.
 # transport.tls.disableCustomTLSFirstByte = true
 
 # Heartbeat configure, it's not recommended to modify the default value.
-# The default value of heartbeatInterval is 10 and heartbeatTimeout is 90. Set negative value
-# to disable it.
+# When tcpMux = true (default): heartbeatInterval = -1, heartbeatTimeout = -1 (disabled; tcpMux handles keepalive).
+# When tcpMux = false: heartbeatInterval = 30, heartbeatTimeout = 90.
 # transport.heartbeatInterval = 30
 # transport.heartbeatTimeout = 90
 
@@ -226,6 +246,54 @@ localIP = "192.168.31.100"
 localPort = 22
 # If remotePort is 0, frps will assign a random port for you
 remotePort = 0
+
+[[proxies]]
+name = "game_secure"
+type = "tcp"
+localPort = 25565
+remotePort = 6010
+# Secure access: frps refuses every visitor until they present the key. It takes
+# the key in these ways itself, and the backend never sees any of them:
+#   link:   open http://{serverAddr}:6010/?dangnhap=YOUR_KEY once; the visitor's
+#           IP is unlocked for secure.unlockSeconds, then any app connects as usual
+#   basic:  open http://{serverAddr}:6010/ and the browser asks for a username
+#           and password: dangnhap and YOUR_KEY (curl -u "dangnhap:YOUR_KEY" ...)
+#   header: a request with the header "dangnhap: YOUR_KEY", on any method
+#   form:   a POST with the form field dangnhap=YOUR_KEY
+#   json:   a POST with the JSON body {"dangnhap": "YOUR_KEY"}
+#   bearer: "Authorization: Bearer YOUR_KEY"; on a tcp proxy that request goes
+#           straight through to the backend, for API clients
+#   line:   "dangnhap: YOUR_KEY" as the first line of the connection, with the
+#           rest going to the backend - for clients you write yourself
+#   http:   header, form and json together
+# The sign-in page asks for a title and key like a username and password. On a
+# tcp proxy whose backend speaks TLS (the https2http plugin, say), https:// works
+# too: frps signs the visitor in with a self-signed certificate of its own, then
+# sends them on to the backend.
+# Works for tcp, udp, http, https, tcpmux, tcp+udp, mc and pe proxies, but not in
+# a loadBalancer group. frpc will not start the proxy on an frps without support.
+secure.enable = true
+# The name the key travels under: header, query parameter, form field, line prefix
+secure.title = "dangnhap"
+# The key itself, 6-256 characters
+secure.key = "change-me-please"
+# More logins, each a title and key that opens the proxy on its own
+# secure.credentials = [{ title = "anna", key = "another-key-please" }]
+# Accepted ways; empty means link, http and line - basic and bearer only when listed
+# secure.methods = ["link", "basic", "header", "form", "json", "bearer", "line"]
+# How long an unlocked IP stays unlocked, default 43200 (12 hours)
+# secure.unlockSeconds = 43200
+# If set, only these IPs or CIDRs may connect at all - and they still need the key
+# secure.allowIPs = ["203.0.113.0/24"]
+# These IPs or CIDRs connect without the key
+# secure.trustedIPs = ["198.51.100.7"]
+# Anti-spam. 0 means the default, a negative value turns the check off.
+# Ban a source after this many wrong keys, default 5
+# secure.antiSpam.maxFailures = 5
+# Ban a source that tries this often in a minute without a valid key, default 30
+# secure.antiSpam.maxAttemptsPerMinute = 30
+# How long a ban lasts in seconds, default 600
+# secure.antiSpam.banSeconds = 600
 
 [[proxies]]
 name = "dns"

@@ -1,6 +1,6 @@
 <template>
   <!-- Edit mode: use el-form-item for validation -->
-  <el-form-item v-if="!readonly" :label="label" :prop="prop" :class="($attrs.class as string)">
+  <el-form-item v-if="!readonly" :label="label" :prop="prop" :rules="rules" :class="($attrs.class as string)">
     <!-- text -->
     <el-input
       v-if="type === 'text'"
@@ -12,7 +12,7 @@
     <!-- number -->
     <el-input
       v-else-if="type === 'number'"
-      :model-value="modelValue != null ? String(modelValue) : ''"
+      :model-value="numberDraft"
       :placeholder="placeholder"
       :disabled="disabled"
       @update:model-value="handleNumberInput($event)"
@@ -112,7 +112,8 @@
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref, watch } from 'vue'
+import type { FormItemRule } from 'element-plus'
 import KeyValueEditor from './KeyValueEditor.vue'
 import StringListEditor from './StringListEditor.vue'
 import PopoverMenu from '@shared/components/PopoverMenu.vue'
@@ -128,6 +129,9 @@ const props = withDefaults(
     disabled?: boolean
     tip?: string
     prop?: string
+    // Rules for a field the form's own rules cannot name ahead of time - one
+    // row of a list, say.
+    rules?: FormItemRule[]
     options?: Array<{ label: string; value: string | number }>
     min?: number
     max?: number
@@ -142,6 +146,7 @@ const props = withDefaults(
     disabled: false,
     tip: '',
     prop: '',
+    rules: undefined,
     options: () => [],
     min: undefined,
     max: undefined,
@@ -154,8 +159,33 @@ const emit = defineEmits<{
   'update:modelValue': [value: any]
 }>()
 
+const numberDraft = ref(
+  props.modelValue != null ? String(props.modelValue) : '',
+)
+const preserveNumberDraft = ref(false)
+
+watch(
+  () => props.modelValue,
+  (value) => {
+    if (preserveNumberDraft.value && value == null) {
+      preserveNumberDraft.value = false
+      return
+    }
+    preserveNumberDraft.value = false
+    numberDraft.value = value != null ? String(value) : ''
+  },
+)
+
 const handleNumberInput = (val: string) => {
+  numberDraft.value = val
   if (val === '') {
+    emit('update:modelValue', undefined)
+    return
+  }
+  // Keep a leading sign as an editing state so negative values can be typed
+  // naturally. The form value is updated once the input becomes a number.
+  if (val === '-' || val === '+') {
+    preserveNumberDraft.value = true
     emit('update:modelValue', undefined)
     return
   }
@@ -164,6 +194,7 @@ const handleNumberInput = (val: string) => {
     let clamped = num
     if (props.min != null && clamped < props.min) clamped = props.min
     if (props.max != null && clamped > props.max) clamped = props.max
+    numberDraft.value = String(clamped)
     emit('update:modelValue', clamped)
   }
 }
