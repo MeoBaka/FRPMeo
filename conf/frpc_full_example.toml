@@ -103,7 +103,7 @@ metricsServer.pprofEnable = false
 # If negative, keep-alive probes are disabled.
 # transport.dialServerKeepalive = 7200
 
-# connections will be established in advance, default value is zero
+# connections will be established in advance, default value is 1 (this fork). Set to 0 to disable.
 transport.poolCount = 5
 
 # If tcp stream multiplexing is used, default is true, it must be same with frps

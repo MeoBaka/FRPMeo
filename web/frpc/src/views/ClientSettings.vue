@@ -202,8 +202,8 @@ const protocolOptions = [
   { label: 'wss (TLS always on)', value: 'wss' },
 ]
 const wireOptions = [
-  { label: 'v1 (default)', value: 'v1' },
-  { label: 'v2', value: 'v2' },
+  { label: 'v1', value: 'v1' },
+  { label: 'v2 (default)', value: 'v2' },
 ]
 const authMethods = [
   { label: 'token', value: 'token' },
@@ -305,7 +305,7 @@ async function doSave() {
   try {
     await http.put('../api/common', { common: cfg })
     confirm.open = false
-    ElMessage.success('Saved. Reload the client for it to take effect.')
+    ElMessage.success('Saved. Restart frpc for it to take effect.')
     await load()
   } catch (e: any) {
     ElMessage.error('Save failed: ' + (e.message || e))
