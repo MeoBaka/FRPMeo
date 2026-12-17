@@ -220,8 +220,24 @@ const (
 	vnetDestIP     = "100.30.1.1" // visitor routes traffic here → through tunnel
 )
 
-func runCase(frps, frpc, tmpDir string, sizeMB int, bc benchCase) result {
+// extServer holds an already-running frps address to use instead of starting one.
+type extServer struct {
+	host       string
+	port       int
+	kcpPort    int
+	quicPort   int
+	token      string
+	tls        bool
+	remotePort int // port on external server for tcp proxy (0 = skip that case)
+}
+
+func runCase(frps, frpc, tmpDir string, sizeMB int, bc benchCase, ext *extServer) result {
 	res := result{label: bc.label}
+
+	// External server: only TCP transport is available (no separate kcp/quic ports).
+	if ext != nil {
+		bc.transport = "tcp"
+	}
 
 	// VirtualNet requires a TUN device; skip gracefully if unavailable.
 	if bc.needVirtualNet && !checkTUN() {
@@ -236,6 +252,24 @@ func runCase(frps, frpc, tmpDir string, sizeMB int, bc benchCase) result {
 	remotePort := allocPort()
 	visitorPort := allocPort()
 
+	// When using an external server, override address/ports used in frpc configs.
+	serverAddr := "127.0.0.1"
+	svrBindPort, svrKCPPort, svrQUICPort := bindPort, kcpPort, quicPort
+	extToken, extTLS := "", false
+	if ext != nil {
+		serverAddr = ext.host
+		svrBindPort, svrKCPPort, svrQUICPort = ext.port, ext.kcpPort, ext.quicPort
+		extToken, extTLS = ext.token, ext.tls
+		// TCP proxy needs an open port on the external server.
+		if bc.proxyType == "tcp" {
+			if ext.remotePort == 0 {
+				res.err = fmt.Errorf("SKIP — tcp proxy needs -rport <port> in external mode")
+				return res
+			}
+			remotePort = ext.remotePort
+		}
+	}
+
 	// ── sink (local backend) ──────────────────────────────────────────────────
 	// VirtualNet: sink must listen on all interfaces so the provider's TUN
 	// (vnetDestIP) can receive connections routed through the tunnel.
@@ -246,17 +280,21 @@ func runCase(frps, frpc, tmpDir string, sizeMB int, bc benchCase) result {
 		sinkCh = startSink(sinkPort)
 	}
 
-	// ── frps config ───────────────────────────────────────────────────────────
-	serverCfg := fmt.Sprintf(`
+	// ── frps config (skipped when using external server) ─────────────────────
+	var serverCfgPath string
+	if ext == nil {
+		serverCfg := fmt.Sprintf(`
 bindPort    = %d
 kcpBindPort = %d
 quicBindPort= %d
 log.level   = "warn"
 `, bindPort, kcpPort, quicPort)
-	serverCfgPath, err := writeConfig(tmpDir, fmt.Sprintf("frps-%d", bindPort), serverCfg)
-	if err != nil {
-		res.err = err
-		return res
+		var cfgErr error
+		serverCfgPath, cfgErr = writeConfig(tmpDir, fmt.Sprintf("frps-%d", bindPort), serverCfg)
+		if cfgErr != nil {
+			res.err = cfgErr
+			return res
+		}
 	}
 
 	// ── frpc provider config ──────────────────────────────────────────────────
@@ -301,12 +339,12 @@ type = "virtual_net"
 	}
 
 	// For KCP and QUIC, frpc must connect to the matching protocol port on frps.
-	serverPort := bindPort
+	serverPort := svrBindPort
 	switch bc.transport {
 	case "kcp":
-		serverPort = kcpPort
+		serverPort = svrKCPPort
 	case "quic":
-		serverPort = quicPort
+		serverPort = svrQUICPort
 	}
 
 	var providerVNetHeader string
@@ -320,13 +358,16 @@ VirtualNet = true
 `, vnetProviderIP)
 	}
 
-	providerCfg := fmt.Sprintf(`
-serverAddr = "127.0.0.1"
-serverPort = %d
-log.level  = "warn"
-[transport]
-protocol = %q
-`, serverPort, bc.transport) + providerVNetHeader + providerProxy
+	authLine := ""
+	if extToken != "" {
+		authLine = fmt.Sprintf("auth.token = %q\n", extToken)
+	}
+	tlsLine := ""
+	if extTLS {
+		tlsLine = "tls.enable = true\n"
+	}
+	providerCfg := fmt.Sprintf("serverAddr = %q\nserverPort = %d\nlog.level  = \"warn\"\n%s[transport]\nprotocol = %q\n%s",
+		serverAddr, serverPort, authLine, bc.transport, tlsLine) + providerVNetHeader + providerProxy
 
 	providerPath, err := writeConfig(tmpDir, fmt.Sprintf("frpc-provider-%d", bindPort), providerCfg)
 	if err != nil {
@@ -334,17 +375,19 @@ protocol = %q
 		return res
 	}
 
-	// ── start frps ────────────────────────────────────────────────────────────
-	frpsProc, err := startProc(frps, serverCfgPath)
-	if err != nil {
-		res.err = fmt.Errorf("start frps: %w", err)
-		return res
-	}
-	defer frpsProc.stop()
+	// ── start frps (skipped when using external server) ───────────────────────
+	if ext == nil {
+		frpsProc, err := startProc(frps, serverCfgPath)
+		if err != nil {
+			res.err = fmt.Errorf("start frps: %w", err)
+			return res
+		}
+		defer frpsProc.stop()
 
-	if err := waitTCP(fmt.Sprintf("127.0.0.1:%d", bindPort), 5*time.Second); err != nil {
-		res.err = fmt.Errorf("frps not ready: %w", err)
-		return res
+		if err := waitTCP(fmt.Sprintf("127.0.0.1:%d", bindPort), 5*time.Second); err != nil {
+			res.err = fmt.Errorf("frps not ready: %w", err)
+			return res
+		}
 	}
 
 	// ── start frpc provider ───────────────────────────────────────────────────
@@ -418,13 +461,8 @@ VirtualNet = true
 `, vnetVisitorIP)
 		}
 
-		visitorCfg := fmt.Sprintf(`
-serverAddr = "127.0.0.1"
-serverPort = %d
-log.level  = "warn"
-[transport]
-protocol = %q
-`, serverPort, bc.transport) + visitorVNetHeader + visitorConf
+		visitorCfg := fmt.Sprintf("serverAddr = %q\nserverPort = %d\nlog.level  = \"warn\"\n%s[transport]\nprotocol = %q\n%s",
+			serverAddr, serverPort, authLine, bc.transport, tlsLine) + visitorVNetHeader + visitorConf
 
 		visitorPath, err := writeConfig(tmpDir, fmt.Sprintf("frpc-visitor-%d", bindPort), visitorCfg)
 		if err != nil {
@@ -457,7 +495,7 @@ protocol = %q
 	} else {
 		connectPort = remotePort
 		// Wait for remote port (frps opens it once frpc registers the proxy).
-		if err := waitTCP(fmt.Sprintf("127.0.0.1:%d", remotePort), 10*time.Second); err != nil {
+		if err := waitTCP(fmt.Sprintf("%s:%d", serverAddr, remotePort), 10*time.Second); err != nil {
 			res.err = fmt.Errorf("remote port not ready: %w", err)
 			return res
 		}
@@ -475,7 +513,11 @@ protocol = %q
 	// vnetDestIP is intercepted by the visitor's TUN and routed through the
 	// xtcp tunnel (on a single machine the kernel may also use a direct route,
 	// but TUN read overhead on the provider side is still measured).
-	connectHost := "127.0.0.1"
+	// TCP proxy: data port is on the server; visitor/vnet always bind locally.
+	connectHost := serverAddr
+	if bc.needVisitor {
+		connectHost = "127.0.0.1"
+	}
 	if bc.needVirtualNet {
 		connectHost = vnetDestIP
 	}
@@ -546,15 +588,47 @@ protocol = %q
 // ── main ──────────────────────────────────────────────────────────────────────
 
 func main() {
-	frpsPath := flag.String("frps", "./bin/frps", "path to frps binary")
-	frpcPath := flag.String("frpc", "./bin/frpc", "path to frpc binary")
-	sizeMB   := flag.Int("size", 64, "MB to send per test")
-	typesStr := flag.String("types", "", "comma-separated subset to run (e.g. tcp,stcp,xtcp)")
-	verbose  := flag.Bool("v", false, "print frps/frpc output on failure")
+	frpsPath  := flag.String("frps", "./bin/frps", "path to frps binary")
+	frpcPath  := flag.String("frpc", "./bin/frpc", "path to frpc binary")
+	sizeMB    := flag.Int("size", 64, "MB to send per test")
+	typesStr  := flag.String("types", "", "comma-separated subset to run (e.g. tcp,stcp,xtcp)")
+	verbose   := flag.Bool("v", false, "print frps/frpc output on failure")
+	extHost   := flag.String("server", "", "external frps host (skips starting local frps)")
+	extPort   := flag.Int("server-port", 7000, "external frps TCP bind port")
+	extKCP    := flag.Int("kcp-port", 0, "external frps KCP port (0 = same as server-port)")
+	extQUIC   := flag.Int("quic-port", 0, "external frps QUIC port (0 = same as server-port)")
+	extToken  := flag.String("token", "", "auth token for external frps")
+	extTLSFlg := flag.Bool("tls", false, "connect to external frps with TLS")
+	extRPort  := flag.Int("rport", 0, "port on external server for tcp proxy (0 = skip tcp proxy cases)")
 	flag.Parse()
 
-	// Validate binaries.
-	for _, p := range []string{*frpsPath, *frpcPath} {
+	// Build extServer from flags if -server is given.
+	var ext *extServer
+	if *extHost != "" {
+		kcp, quic := *extKCP, *extQUIC
+		if kcp == 0 {
+			kcp = *extPort
+		}
+		if quic == 0 {
+			quic = *extPort
+		}
+		ext = &extServer{
+			host:       *extHost,
+			port:       *extPort,
+			kcpPort:    kcp,
+			quicPort:   quic,
+			token:      *extToken,
+			tls:        *extTLSFlg,
+			remotePort: *extRPort,
+		}
+	}
+
+	// Validate binaries (frps only needed when running locally).
+	binsToCheck := []string{*frpcPath}
+	if ext == nil {
+		binsToCheck = append(binsToCheck, *frpsPath)
+	}
+	for _, p := range binsToCheck {
 		if _, err := os.Stat(p); err != nil {
 			fmt.Fprintf(os.Stderr, "binary not found: %s\n", p)
 			os.Exit(1)
@@ -589,7 +663,7 @@ func main() {
 	var results []result
 	for _, bc := range cases {
 		fmt.Printf("%-38s  ... running\r", bc.label)
-		r := runCase(*frpsPath, *frpcPath, tmpDir, *sizeMB, bc)
+		r := runCase(*frpsPath, *frpcPath, tmpDir, *sizeMB, bc, ext)
 		results = append(results, r)
 
 		if r.err != nil {
