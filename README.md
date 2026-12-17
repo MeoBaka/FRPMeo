@@ -9,7 +9,7 @@
 > (tcp, udp, http, https, tcpmux, stcp, sudp, xtcp, plugins, the basic dashboard, general
 > installation…) works exactly like the original — read the documentation at the link above.
 
-**Fork version:** `1.10.85.0.70.1.13 [DEV]` · **Branch:** `meobaka` (fork 1.10 on the upstream 0.70.1 line)
+**Fork version:** `1.10.85.0.70.1.13 [DEV]` · **Branch:** `meobaka` (fork 1.10, merged with upstream v0.72.1)
 
 ---
 
@@ -359,7 +359,8 @@ A connection is decided in this order:
 3. **Default policy** — allow or deny.
 
 User connections to every proxy are checked. The control port (with the kcp, quic and ssh gateway
-ports) and the dashboard are checked only when their switches on the page are on.
+ports) and the dashboard (with `metricsServer.port`) are checked only when their switches on the page
+are on.
 
 When the provider cannot be reached:
 

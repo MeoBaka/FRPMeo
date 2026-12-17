@@ -5,6 +5,7 @@ import {
   createDefaultProxyForm,
   createDefaultVisitorForm,
   secureLineApplies,
+  visitorSupportsPlugin,
 } from './proxy-form'
 import type { ProxyDefinition, VisitorDefinition } from './proxy-store'
 
@@ -315,10 +316,10 @@ export function formToStoreVisitor(form: VisitorFormData): VisitorDefinition {
     block.bindPort = form.bindPort
   }
 
-  if (form.pluginType) {
+  if (form.pluginType === 'virtual_net' && visitorSupportsPlugin(form.type)) {
     block.plugin = {
-      type: form.pluginType,
-      ...form.pluginConfig,
+      type: 'virtual_net',
+      destinationIP: form.pluginDestinationIP.trim(),
     }
   }
 
@@ -676,11 +677,10 @@ export function storeVisitorToForm(
   form.bindAddr = c.bindAddr || '127.0.0.1'
   form.bindPort = c.bindPort
 
-  // Plugin (visitor plugin, e.g. virtual_net)
-  if (c.plugin?.type) {
-    form.pluginType = c.plugin.type
-    form.pluginConfig = { ...c.plugin }
-    delete form.pluginConfig.type
+  // Visitor plugin (only on the types whose runtime starts it)
+  if (c.plugin?.type === 'virtual_net' && visitorSupportsPlugin(form.type)) {
+    form.pluginType = 'virtual_net'
+    form.pluginDestinationIP = c.plugin.destinationIP || ''
   }
 
   // XTCP specific

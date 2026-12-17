@@ -263,9 +263,10 @@ type Config struct {
 	// them are how a client reaches frps, and all of them lock every client
 	// out if a deny default reaches them, so they answer to one switch.
 	ControlPort bool `json:"controlPort"`
-	// WebPort protects the dashboard. Off by default, and deliberately so: the
-	// dashboard is where these rules are written, and a rule that shuts it can
-	// only be undone by editing the state file on the host and restarting.
+	// WebPort protects the dashboard and the metrics server. Off by default, and
+	// deliberately so: the dashboard is where these rules are written, and a rule
+	// that shuts it can only be undone by editing the state file on the host and
+	// restarting.
 	WebPort  bool           `json:"webPort"`
 	Default  string         `json:"default"`
 	Rules    []Rule         `json:"rules"`
@@ -445,9 +446,9 @@ func (f *Firewall) AllowControl(remoteAddr string, port int) (bool, string) {
 	return f.decide(remoteAddr, port, false)
 }
 
-// AllowWeb decides whether a peer may reach the dashboard, checked on accept
-// and so before the TLS handshake - a scanner speaking to the wrong protocol
-// never gets far enough to be told so.
+// AllowWeb decides whether a peer may reach the dashboard or the metrics
+// server, checked on accept and so before the TLS handshake - a scanner speaking
+// to the wrong protocol never gets far enough to be told so.
 //
 // Opt-in via the webPort toggle, and for a sharper reason than the control
 // port's: the dashboard is where these rules are written. A rule that shuts it

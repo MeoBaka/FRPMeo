@@ -79,7 +79,7 @@ func TestControlConcurrentReplacementClosesLosingSessions(t *testing.T) {
 					ClientID:     "client",
 					Timestamp:    1,
 					PrivilegeKey: util.GetAuthKey("", 1),
-				}, false, wire.ProtocolV1, server)
+				}, false, wire.ProtocolV1, "", server)
 				if r.err == nil {
 					r.err = svr.completeControlLogin(r.ctl, func() error { return nil })
 				}
@@ -175,7 +175,7 @@ func newYamuxTestControl(t *testing.T, svr *Service) (*Control, *fmux.Session, *
 		ClientID:     "client",
 		Timestamp:    1,
 		PrivilegeKey: util.GetAuthKey("", 1),
-	}, false, wire.ProtocolV1, server)
+	}, false, wire.ProtocolV1, "", server)
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		_ = ctl.Close()

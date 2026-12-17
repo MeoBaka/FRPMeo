@@ -255,7 +255,14 @@ func (pxy *TCPUDPProxy) runUDPRelay() {
 			}
 			pxy.workConn = conn
 			pxy.mu.Unlock()
-			payloadConn := msg.NewConn(conn, msg.NewReadWriter(conn, pxy.wireProtocol))
+
+			payloadRW, err := msg.NewUDPPacketReadWriter(conn, pxy.wireProtocol, pxy.udpPacketCodec)
+			if err != nil {
+				xl.Errorf("create UDP packet read writer: %v", err)
+				conn.Close()
+				continue
+			}
+			payloadConn := msg.NewConn(conn, payloadRW)
 			ctx, cancel := context.WithCancel(context.Background())
 			done := make(chan struct{})
 			go workConnReaderFn(payloadConn, done)

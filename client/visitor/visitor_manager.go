@@ -48,7 +48,7 @@ type Manager struct {
 
 // NewManager creates a visitor manager owned by the client Service (not by a
 // single control connection). Its session context (runID / connectServer /
-// msgTransporter) is (re)bound on every control (re)connect via UpdateSession,
+// msgTransporter / udpPacketCodec) is (re)bound on every control (re)connect via UpdateSession,
 // so visitors — and in particular the P2P tunnels held by xtcp/xudp/xtcp+xudp
 // visitors — survive frps going down: the manager is only Closed on real service
 // shutdown, never on a lost control connection.
@@ -80,8 +80,9 @@ func (vm *Manager) UpdateSession(
 	runID string,
 	connectServer func() (*msg.Conn, error),
 	msgTransporter transport.MessageTransporter,
+	udpPacketCodec string,
 ) {
-	vm.helper.update(runID, connectServer, msgTransporter)
+	vm.helper.update(runID, connectServer, msgTransporter, udpPacketCodec)
 }
 
 // keepVisitorsRunning checks all visitors' status periodically, if some visitor is not running, start it.
@@ -220,18 +221,20 @@ type visitorHelperImpl struct {
 	connectServerFn func() (*msg.Conn, error)
 	msgTransporter  transport.MessageTransporter
 	runID           string
+	udpPacketCodec  string
 
 	// vnetController and transferConnFn are stable for the manager's lifetime.
 	vnetController *vnet.Controller
 	transferConnFn func(name string, conn net.Conn) error
 }
 
-func (v *visitorHelperImpl) update(runID string, connectServer func() (*msg.Conn, error), msgTransporter transport.MessageTransporter) {
+func (v *visitorHelperImpl) update(runID string, connectServer func() (*msg.Conn, error), msgTransporter transport.MessageTransporter, udpPacketCodec string) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.runID = runID
 	v.connectServerFn = connectServer
 	v.msgTransporter = msgTransporter
+	v.udpPacketCodec = udpPacketCodec
 }
 
 func (v *visitorHelperImpl) ConnectServer() (*msg.Conn, error) {
@@ -262,4 +265,12 @@ func (v *visitorHelperImpl) RunID() string {
 	v.mu.RLock()
 	defer v.mu.RUnlock()
 	return v.runID
+}
+
+// UDPPacketCodec belongs to the current session, so a visitor asks for it after
+// ConnectServer, for every connection it opens.
+func (v *visitorHelperImpl) UDPPacketCodec() string {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	return v.udpPacketCodec
 }

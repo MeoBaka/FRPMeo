@@ -41,10 +41,11 @@
         <label>Also protect this dashboard</label>
         <el-switch v-model="snap.webPort" @change="save" />
         <span class="hint">
-          Applies rules to webServer.port, on accept and so before the TLS
-          handshake. Careful: this page is what edits these rules, so a rule or
-          default policy that blocks the port can only be undone by editing
-          frps_firewall.json on the server and restarting frps.
+          Applies rules to webServer.port, and to metricsServer.port when that
+          is set, on accept and so before the TLS handshake. Careful: this page
+          is what edits these rules, so a rule or default policy that blocks the
+          port can only be undone by editing frps_firewall.json on the server
+          and restarting frps.
         </span>
       </div>
     </el-card>

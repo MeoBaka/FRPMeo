@@ -51,6 +51,7 @@ import {
   createDefaultVisitorForm,
   formToStoreVisitor,
   storeVisitorToForm,
+  visitorSupportsPlugin,
 } from '../types'
 import { getStoreVisitor } from '../api/frpc'
 import { useVisitorStore } from '../stores/visitor'
@@ -100,6 +101,22 @@ const formRules: FormRules = {
         }
         if (value === 0) {
           callback(new Error('Bind port cannot be 0'))
+          return
+        }
+        callback()
+      },
+      trigger: 'blur',
+    },
+  ],
+  pluginDestinationIP: [
+    {
+      validator: (_rule, value, callback) => {
+        if (
+          form.value.pluginType === 'virtual_net' &&
+          visitorSupportsPlugin(form.value.type) &&
+          !value?.trim()
+        ) {
+          callback(new Error('Destination IP is required for virtual_net'))
           return
         }
         callback()

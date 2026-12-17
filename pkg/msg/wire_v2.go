@@ -43,7 +43,12 @@ const (
 	V2TypeNatHoleResp        uint16 = 16
 	V2TypeNatHoleSid         uint16 = 17
 	V2TypeNatHoleReport      uint16 = 18
-	V2TypeProxyMetrics       uint16 = 19
+	// 19 is taken twice. ProxyMetrics goes over the control connection and
+	// binary UDP packets over work and visitor connections, so one never shows
+	// up where the other is expected. ProxyMetrics had it first in this fork and
+	// deployed frpc send it, so it cannot move either.
+	V2TypeProxyMetrics    uint16 = 19
+	V2TypeUDPPacketBinary uint16 = 19
 )
 
 var v2MsgTypeMap = map[uint16]any{

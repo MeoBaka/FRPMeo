@@ -333,11 +333,8 @@ func (rp *HTTPReverseProxy) ServeHTTP(rw http.ResponseWriter, req *http.Request)
 		// Handed the request that will be forwarded, so a check can strip what
 		// the backend should not see - a secure proxy's key, for one.
 		if d := rc.AllowFn(newreq); !d.Allowed {
-
 			// Retry-After first: it has to be on the ResponseWriter before
-
 			// http.Error writes the header out.
-
 			if d.RetryAfterSec > 0 {
 				rw.Header().Set("Retry-After", strconv.Itoa(d.RetryAfterSec))
 			}
@@ -349,7 +346,6 @@ func (rp *HTTPReverseProxy) ServeHTTP(rw http.ResponseWriter, req *http.Request)
 			}
 
 			code := d.StatusCode
-
 			if code == 0 {
 				code = http.StatusForbidden
 			}
@@ -362,7 +358,6 @@ func (rp *HTTPReverseProxy) ServeHTTP(rw http.ResponseWriter, req *http.Request)
 			}
 
 			return
-
 		}
 	}
 	if !checkRouteAuthByRequest(req, rc) {

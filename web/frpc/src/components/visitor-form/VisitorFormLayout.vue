@@ -4,21 +4,26 @@
       <VisitorBaseSection v-model="form" :readonly="readonly" :editing="editing" />
     </ConfigSection>
     <VisitorConnectionSection v-model="form" :readonly="readonly" />
+    <VisitorPluginSection
+      v-if="visitorSupportsPlugin(form.type)"
+      v-model="form"
+      :readonly="readonly"
+    />
     <VisitorTransportSection v-model="form" :readonly="readonly" />
     <VisitorXtcpSection v-if="['xtcp', 'xudp', 'xtcp+xudp'].includes(form.type)" v-model="form" :readonly="readonly" />
-    <VisitorPluginSection v-model="form" :readonly="readonly" />
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed } from 'vue'
 import type { VisitorFormData } from '../../types'
+import { visitorSupportsPlugin } from '../../types'
 import ConfigSection from '../ConfigSection.vue'
 import VisitorBaseSection from './VisitorBaseSection.vue'
 import VisitorConnectionSection from './VisitorConnectionSection.vue'
+import VisitorPluginSection from './VisitorPluginSection.vue'
 import VisitorTransportSection from './VisitorTransportSection.vue'
 import VisitorXtcpSection from './VisitorXtcpSection.vue'
-import VisitorPluginSection from './VisitorPluginSection.vue'
 
 const props = withDefaults(defineProps<{
   modelValue: VisitorFormData

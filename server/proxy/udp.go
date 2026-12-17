@@ -131,7 +131,6 @@ func (pxy *UDPProxy) Run() (remoteAddr string, err error) {
 	pxy.checkCloseCh = make(chan int)
 
 	// read message from workConn, if it returns any error, notify proxy to start a new workConn
-
 	workConnReaderFn := func(payloadConn *msg.Conn, done chan<- struct{}) {
 		defer close(done)
 		for {
@@ -253,9 +252,13 @@ func (pxy *UDPProxy) Run() (remoteAddr string, err error) {
 			pxy.mu.Unlock()
 
 			// Plain UDP payload follows the negotiated wire protocol for message framing.
-
-			payloadConn := msg.NewConn(conn, msg.NewReadWriter(conn, pxy.wireProtocol))
-
+			payloadRW, err := msg.NewUDPPacketReadWriter(conn, pxy.wireProtocol, pxy.udpPacketCodec)
+			if err != nil {
+				xl.Errorf("create UDP packet read writer: %v", err)
+				conn.Close()
+				continue
+			}
+			payloadConn := msg.NewConn(conn, payloadRW)
 			ctx, cancel := context.WithCancel(context.Background())
 
 			done := make(chan struct{})

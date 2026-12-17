@@ -84,6 +84,11 @@ func TestV2MessageTypeIDsAreStable(t *testing.T) {
 	require.Equal(t, uint16(16), V2TypeNatHoleResp)
 	require.Equal(t, uint16(17), V2TypeNatHoleSid)
 	require.Equal(t, uint16(18), V2TypeNatHoleReport)
+	require.Equal(t, uint16(19), V2TypeUDPPacketBinary)
+	require.Equal(t, uint16(19), V2TypeProxyMetrics)
+	// The registry entry belongs to ProxyMetrics, on the control connection.
+	// Binary UDP has a dedicated codec and must not take it over.
+	require.IsType(t, ProxyMetrics{}, v2MsgTypeMap[V2TypeUDPPacketBinary])
 }
 
 func TestV2MessageFrameEncoding(t *testing.T) {

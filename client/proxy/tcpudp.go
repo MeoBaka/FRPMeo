@@ -116,9 +116,16 @@ func (pxy *TCPUDPProxy) handleUDPWorkConn(conn net.Conn) {
 		return
 	}
 
+	workConn := netpkg.WrapReadWriteCloserToConn(remote, conn)
+	payloadRW, err := msg.NewUDPPacketReadWriter(workConn, pxy.clientCfg.Transport.WireProtocol, pxy.udpPacketCodec)
+	if err != nil {
+		xl.Errorf("create UDP packet read writer: %v", err)
+		workConn.Close()
+		return
+	}
+
 	pxy.mu.Lock()
-	pxy.workConn = netpkg.WrapReadWriteCloserToConn(remote, conn)
-	payloadRW := msg.NewReadWriter(pxy.workConn, pxy.clientCfg.Transport.WireProtocol)
+	pxy.workConn = workConn
 
 	// The goroutines below use these locals: the fields belong to whichever work
 	// connection was installed last.

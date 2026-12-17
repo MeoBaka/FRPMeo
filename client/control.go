@@ -51,6 +51,8 @@ type SessionContext struct {
 	// ServerFeatures is what frps advertised in its login response; see
 	// msg.FeatureSecureProxy.
 	ServerFeatures []string
+	// UDPPacketCodec is immutable for the lifetime of this negotiated session.
+	UDPPacketCodec string
 }
 
 type Control struct {
@@ -102,7 +104,14 @@ func NewControl(ctx context.Context, sessionCtx *SessionContext, vm *visitor.Man
 	ctl.registerMsgHandlers()
 	ctl.msgTransporter = transport.NewMessageTransporter(ctl.msgDispatcher)
 
-	ctl.pm = proxy.NewManager(ctl.ctx, sessionCtx.Common, sessionCtx.Auth.EncryptionKey(), ctl.msgTransporter, sessionCtx.VnetController)
+	ctl.pm = proxy.NewManager(
+		ctl.ctx,
+		sessionCtx.Common,
+		sessionCtx.Auth.EncryptionKey(),
+		ctl.msgTransporter,
+		sessionCtx.VnetController,
+		sessionCtx.UDPPacketCodec,
+	)
 	ctl.pm.SetServerFeatures(sessionCtx.ServerFeatures)
 	return ctl, nil
 }
@@ -116,7 +125,7 @@ func (ctl *Control) Run(proxyCfgs []v1.ProxyConfigurer, visitorCfgs []v1.Visitor
 	// Bind the shared visitor manager to this (re)connected control, then apply
 	// visitor configs. Existing visitors persist across reconnects; only their
 	// session context is refreshed here.
-	ctl.vm.UpdateSession(ctl.sessionCtx.RunID, ctl.connectServer, ctl.msgTransporter)
+	ctl.vm.UpdateSession(ctl.sessionCtx.RunID, ctl.connectServer, ctl.msgTransporter, ctl.sessionCtx.UDPPacketCodec)
 	ctl.vm.UpdateAll(visitorCfgs)
 }
 
@@ -170,7 +179,6 @@ func (ctl *Control) handleNewProxyResp(m msg.Message) {
 	// Server will return NewProxyResp message to each NewProxy message.
 	// Start a new proxy handler if no error got
 	proxyName := naming.StripUserPrefix(ctl.sessionCtx.Common.User, inMsg.ProxyName)
-
 	respErr := inMsg.Error
 
 	// frps has to confirm it is enforcing secure access. One that registered a
@@ -182,7 +190,6 @@ func (ctl *Control) handleNewProxyResp(m msg.Message) {
 	}
 
 	err := ctl.pm.StartProxy(proxyName, inMsg.RemoteAddr, respErr)
-
 	if err != nil {
 		xl.Warnf("[%s] start error: %v", proxyName, err)
 	} else {

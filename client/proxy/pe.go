@@ -122,9 +122,18 @@ func (pxy *PEProxy) InWorkConn(conn net.Conn, _ *msg.StartWorkConn) {
 		return
 	}
 
+	workConn := netpkg.WrapReadWriteCloserToConn(remote, conn)
+	// frps relays pe with the same code as udp, so the packet codec negotiated at
+	// login applies here too.
+	payloadRW, err := msg.NewUDPPacketReadWriter(workConn, pxy.clientCfg.Transport.WireProtocol, pxy.udpPacketCodec)
+	if err != nil {
+		xl.Errorf("create UDP packet read writer: %v", err)
+		workConn.Close()
+		return
+	}
+
 	pxy.mu.Lock()
-	pxy.workConn = netpkg.WrapReadWriteCloserToConn(remote, conn)
-	payloadRW := msg.NewReadWriter(pxy.workConn, pxy.clientCfg.Transport.WireProtocol)
+	pxy.workConn = workConn
 	// The goroutines below use these locals: the fields belong to whichever work
 	// connection was installed last.
 	readCh := make(chan *msg.UDPPacket, 1024)

@@ -140,6 +140,10 @@ export interface VisitorFormData {
   bindAddr: string
   bindPort: number | undefined
 
+  // Visitor plugin
+  pluginType: '' | 'virtual_net'
+  pluginDestinationIP: string
+
   // XTCP specific (XTCPVisitorConfig)
   protocol: string
   keepTunnelOpen: boolean
@@ -148,10 +152,12 @@ export interface VisitorFormData {
   fallbackTo: string
   fallbackTimeoutMs: number | undefined
   natTraversalDisableAssistedAddrs: boolean
+}
 
-  // Plugin (visitor plugin, e.g. virtual_net)
-  pluginType: string
-  pluginConfig: Record<string, any>
+// The visitor plugin hands connections to a stream listener, so only the types
+// that carry TCP start it. frpc ignores it on sudp and xudp.
+export function visitorSupportsPlugin(type: VisitorType): boolean {
+  return ['stcp', 'xtcp', 'stcp+sudp', 'xtcp+xudp'].includes(type)
 }
 
 export function createDefaultProxyForm(): ProxyFormData {
@@ -243,6 +249,9 @@ export function createDefaultVisitorForm(): VisitorFormData {
     bindAddr: '127.0.0.1',
     bindPort: undefined,
 
+    pluginType: '',
+    pluginDestinationIP: '',
+
     protocol: 'quic',
     keepTunnelOpen: false,
     maxRetriesAnHour: undefined,
@@ -250,8 +259,5 @@ export function createDefaultVisitorForm(): VisitorFormData {
     fallbackTo: '',
     fallbackTimeoutMs: undefined,
     natTraversalDisableAssistedAddrs: false,
-
-    pluginType: '',
-    pluginConfig: {},
   }
 }

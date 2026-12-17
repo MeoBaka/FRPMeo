@@ -16,6 +16,7 @@ package proxy
 
 import (
 	"context"
+	"encoding/binary"
 	"io"
 	"net"
 	"strconv"
@@ -46,6 +47,13 @@ var udpRelayConfigs = map[string]func(remotePort int) v1.ProxyConfigurer{
 
 func newUDPRelayForTest(t *testing.T, cfg v1.ProxyConfigurer, getWorkConn GetWorkConnFn) (Proxy, *controller.ResourceController) {
 	t.Helper()
+	return newUDPRelayWithCodecForTest(t, cfg, "", getWorkConn)
+}
+
+func newUDPRelayWithCodecForTest(
+	t *testing.T, cfg v1.ProxyConfigurer, udpPacketCodec string, getWorkConn GetWorkConnFn,
+) (Proxy, *controller.ResourceController) {
+	t.Helper()
 	limited, err := types.NewBandwidthQuantity("10MB")
 	require.NoError(t, err)
 	rc := &controller.ResourceController{
@@ -59,6 +67,7 @@ func newUDPRelayForTest(t *testing.T, cfg v1.ProxyConfigurer, getWorkConn GetWor
 		Configurer:         cfg,
 		ServerCfg:          &v1.ServerConfig{ProxyBindAddr: "127.0.0.1", UDPPacketSize: 1500, MaxBandwidthPerProxy: limited},
 		WireProtocol:       wire.ProtocolV2,
+		UDPPacketCodec:     udpPacketCodec,
 	})
 	require.NoError(t, err)
 	return pxy, rc
@@ -180,4 +189,60 @@ func TestTCPUDPProxyClosesTCPListenerWhenUDPFails(t *testing.T) {
 	ln, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
 	require.NoError(t, err, "the tcp listener was left open")
 	ln.Close()
+}
+
+// Every relay that frpc reads with the negotiated packet codec has to speak it
+// as well, and keep to json for an frpc that never offered another.
+func TestUDPRelayUsesNegotiatedPacketCodec(t *testing.T) {
+	for name, cfg := range udpRelayConfigs {
+		for codec, wantType := range map[string]uint16{
+			"":                        msg.V2TypeUDPPacket,
+			wire.UDPPacketCodecBinary: msg.V2TypeUDPPacketBinary,
+		} {
+			t.Run(name+"/"+codec, func(t *testing.T) {
+				frpcSide, frpsSide := net.Pipe()
+				defer frpcSide.Close()
+
+				handed := make(chan struct{}, 1)
+				handed <- struct{}{}
+				pxy, _ := newUDPRelayWithCodecForTest(t, cfg(0), codec, func() (*WorkConn, error) {
+					select {
+					case <-handed:
+						return NewWorkConn(msg.NewConn(frpsSide, msg.NewV2ReadWriter(frpsSide))), nil
+					default:
+						return nil, net.ErrClosed
+					}
+				})
+				remoteAddr, err := pxy.Run()
+				require.NoError(t, err)
+				defer pxy.Close()
+
+				_ = frpcSide.SetDeadline(time.Now().Add(5 * time.Second))
+				var start msg.StartWorkConn
+				require.NoError(t, msg.NewV2ReadWriter(frpcSide).ReadMsgInto(&start))
+
+				user, err := net.Dial("udp", "127.0.0.1"+remoteAddr)
+				require.NoError(t, err)
+				defer user.Close()
+				_, err = user.Write([]byte("ping"))
+				require.NoError(t, err)
+
+				frame, err := wire.NewConn(frpcSide).ReadFrame()
+				require.NoError(t, err)
+				require.Equal(t, wantType, binary.BigEndian.Uint16(frame.Payload[:2]))
+
+				rw, err := msg.NewUDPPacketReadWriter(frpcSide, wire.ProtocolV2, codec)
+				require.NoError(t, err)
+				require.NoError(t, rw.WriteMsg(&msg.UDPPacket{
+					Content:    []byte("pong"),
+					RemoteAddr: user.LocalAddr().(*net.UDPAddr),
+				}))
+				buf := make([]byte, 16)
+				_ = user.SetReadDeadline(time.Now().Add(5 * time.Second))
+				n, err := user.Read(buf)
+				require.NoError(t, err)
+				require.Equal(t, "pong", string(buf[:n]))
+			})
+		}
+	}
 }

@@ -62,7 +62,33 @@ type Server struct {
 func NewServer(cfg v1.WebServerConfig) (*Server, error) {
 	assets.Load(cfg.AssetsDir)
 
-	addr := net.JoinHostPort(cfg.Addr, strconv.Itoa(cfg.Port))
+	// Before newServer, which ends by binding the port: nothing that can fail may
+	// come after it.
+	g, err := guard.New(guard.Config{
+		AllowCIDRs:       cfg.AllowCIDRs,
+		MaxLoginFailures: cfg.MaxLoginFailures,
+		BanSeconds:       cfg.LoginBanSeconds,
+	})
+	if err != nil {
+		return nil, err
+	}
+	s, err := newServer(cfg.Addr, cfg.Port, cfg.User, cfg.Password, cfg.TLS)
+	if err != nil {
+		return nil, err
+	}
+	s.guard = g
+	// The guard counts failures itself. Anyone calling SetOnAuthFail is added
+	// alongside rather than in place of it, so wiring an observer cannot
+	// silently disarm the ban.
+	s.auth.SetOnAuthFail(g.ReportLoginFailure)
+	if cfg.PprofEnable {
+		s.registerPprofHandlers()
+	}
+	return s, nil
+}
+
+func newServer(bindAddr string, port int, user, password string, tlsConfig *v1.TLSConfig) (*Server, error) {
+	addr := net.JoinHostPort(bindAddr, strconv.Itoa(port))
 	if addr == ":" {
 		addr = ":http"
 	}
@@ -86,11 +112,8 @@ func NewServer(cfg v1.WebServerConfig) (*Server, error) {
 		hs:     hs,
 		router: router,
 	}
-	if cfg.PprofEnable {
-		s.registerPprofHandlers()
-	}
-	if cfg.TLS != nil {
-		cert, err := tls.LoadX509KeyPair(cfg.TLS.CertFile, cfg.TLS.KeyFile)
+	if tlsConfig != nil {
+		cert, err := tls.LoadX509KeyPair(tlsConfig.CertFile, tlsConfig.KeyFile)
 		if err != nil {
 			return nil, err
 		}
@@ -98,20 +121,7 @@ func NewServer(cfg v1.WebServerConfig) (*Server, error) {
 			Certificates: []tls.Certificate{cert},
 		}
 	}
-	var err error
-	s.guard, err = guard.New(guard.Config{
-		AllowCIDRs:       cfg.AllowCIDRs,
-		MaxLoginFailures: cfg.MaxLoginFailures,
-		BanSeconds:       cfg.LoginBanSeconds,
-	})
-	if err != nil {
-		return nil, err
-	}
-	s.auth = netpkg.NewHTTPAuthMiddleware(cfg.User, cfg.Password).SetAuthFailDelay(200 * time.Millisecond)
-	// The guard counts failures itself. Anyone calling SetOnAuthFail is added
-	// alongside rather than in place of it, so wiring an observer cannot
-	// silently disarm the ban.
-	s.auth.SetOnAuthFail(s.guard.ReportLoginFailure)
+	s.auth = netpkg.NewHTTPAuthMiddleware(user, password).SetAuthFailDelay(200 * time.Millisecond)
 	s.authMiddleware = s.auth.Middleware
 
 	// Bind only after all fallible preparation so an error cannot leak the listener.
@@ -125,29 +135,22 @@ func NewServer(cfg v1.WebServerConfig) (*Server, error) {
 
 // SetOnAuthFail installs a callback run for every rejected login on this
 // server, with the address it came from.
-
 //
-
 // Separate from the allow list because it answers a different question: the
 // list decides whether a peer may reach the handshake at all, this reports
 // what the peer turned out to be once it got there. A wrong password is the
 // clearest evidence this port produces - nobody who belongs here gets it wrong
 // again and again - so it is worth acting on with far less patience than a
 // rate.
-
 //
-
 // Must be called before Run.
-
 func (s *Server) SetOnAuthFail(fn func(remoteAddr string)) {
 	if s.auth == nil || fn == nil {
 		return
 	}
 	g := s.guard
-
 	s.auth.SetOnAuthFail(func(remoteAddr string) {
 		g.ReportLoginFailure(remoteAddr)
-
 		fn(remoteAddr)
 	})
 }
@@ -173,7 +176,6 @@ func (s *Server) Run() error {
 	ln := s.ln
 	// Before the TLS wrapper, not after: a connection turned away here must not
 	// have been handed to a handshake first.
-
 	if allow := s.admit(); allow != nil {
 		ln = &filteredListener{Listener: ln, allow: allow}
 	}
