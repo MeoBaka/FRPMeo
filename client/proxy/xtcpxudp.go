@@ -180,7 +180,7 @@ func (pxy *XTCPXUDPProxy) listenByKCP(listenConn *net.UDPConn, raddr *net.UDPAdd
 	}
 	defer lConn.Close()
 
-	remote, err := netpkg.NewKCPConnFromUDP(lConn, true, raddr.String())
+	remote, err := netpkg.NewKCPConnFromUDP(lConn, true, raddr.String(), pxy.clientCfg.Transport.KCPWindow)
 	if err != nil {
 		xl.Warnf("create kcp connection from udp connection error: %v", err)
 		return

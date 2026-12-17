@@ -60,6 +60,9 @@ func (v *ConfigValidator) ValidateServerConfig(c *v1.ServerConfig) (Warning, err
 	if c.Transport.MaxPoolCount < 0 {
 		errs = AppendError(errs, fmt.Errorf("invalid transport.maxPoolCount, must be non-negative"))
 	}
+	if c.Transport.KCPWindow < 0 || c.Transport.KCPWindow > 4096 {
+		errs = AppendError(errs, fmt.Errorf("transport.kcpWindow must be between 1 and 4096"))
+	}
 
 	for _, p := range c.HTTPPlugins {
 		if !lo.Every(SupportedHTTPPluginOps, p.Ops) {

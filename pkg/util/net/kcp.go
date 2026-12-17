@@ -32,7 +32,9 @@ type KCPListener struct {
 	closeOnce sync.Once
 }
 
-func ListenKcp(address string) (l *KCPListener, err error) {
+// ListenKcp starts a KCP listener on address. windowSize sets the KCP send/receive
+// window (number of packets); it must be in [1, 4096].
+func ListenKcp(address string, windowSize int) (l *KCPListener, err error) {
 	listener, err := kcp.ListenWithOptions(address, nil, 10, 3)
 	if err != nil {
 		return l, err
@@ -61,7 +63,7 @@ func ListenKcp(address string) (l *KCPListener, err error) {
 			conn.SetWriteDelay(true)
 			conn.SetNoDelay(1, 20, 2, 1)
 			conn.SetMtu(1350)
-			conn.SetWindowSize(1024, 1024)
+			conn.SetWindowSize(windowSize, windowSize)
 			conn.SetACKNoDelay(false)
 
 			select {
@@ -103,7 +105,9 @@ func (l *KCPListener) Addr() net.Addr {
 	return l.listener.Addr()
 }
 
-func NewKCPConnFromUDP(conn *net.UDPConn, connected bool, raddr string) (net.Conn, error) {
+// NewKCPConnFromUDP wraps an existing UDP conn as a KCP connection.
+// windowSize sets the KCP send/receive window (number of packets); it must be in [1, 4096].
+func NewKCPConnFromUDP(conn *net.UDPConn, connected bool, raddr string, windowSize int) (net.Conn, error) {
 	udpAddr, err := net.ResolveUDPAddr("udp", raddr)
 	if err != nil {
 		return nil, err
@@ -120,7 +124,7 @@ func NewKCPConnFromUDP(conn *net.UDPConn, connected bool, raddr string) (net.Con
 	kcpConn.SetWriteDelay(true)
 	kcpConn.SetNoDelay(1, 20, 2, 1)
 	kcpConn.SetMtu(1350)
-	kcpConn.SetWindowSize(1024, 1024)
+	kcpConn.SetWindowSize(windowSize, windowSize)
 	kcpConn.SetACKNoDelay(false)
 	return kcpConn, nil
 }

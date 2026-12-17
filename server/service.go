@@ -268,7 +268,7 @@ func NewService(cfg *v1.ServerConfig) (*Service, error) {
 	// Listen for accepting connections from client using kcp protocol.
 	if cfg.KCPBindPort > 0 {
 		address := net.JoinHostPort(cfg.BindAddr, strconv.Itoa(cfg.KCPBindPort))
-		listener, err := netpkg.ListenKcp(address)
+		listener, err := netpkg.ListenKcp(address, cfg.Transport.KCPWindow)
 		if err != nil {
 			return nil, fmt.Errorf("listen on kcp udp address %s error: %v", address, err)
 		}

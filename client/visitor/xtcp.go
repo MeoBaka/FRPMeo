@@ -55,7 +55,7 @@ func (sv *XTCPVisitor) Run() (err error) {
 	sv.ctx, sv.cancel = context.WithCancel(sv.ctx)
 
 	if sv.cfg.Protocol == "kcp" {
-		sv.session = NewKCPTunnelSession()
+		sv.session = NewKCPTunnelSession(sv.clientCfg.Transport.KCPWindow)
 	} else {
 		sv.session = NewQUICTunnelSession(sv.clientCfg)
 	}
@@ -325,13 +325,14 @@ type TunnelSession interface {
 }
 
 type KCPTunnelSession struct {
-	session *fmux.Session
-	lConn   *net.UDPConn
-	mu      sync.RWMutex
+	session    *fmux.Session
+	lConn      *net.UDPConn
+	mu         sync.RWMutex
+	windowSize int
 }
 
-func NewKCPTunnelSession() TunnelSession {
-	return &KCPTunnelSession{}
+func NewKCPTunnelSession(windowSize int) TunnelSession {
+	return &KCPTunnelSession{windowSize: windowSize}
 }
 
 func (ks *KCPTunnelSession) Init(listenConn *net.UDPConn, raddr *net.UDPAddr) error {
@@ -341,7 +342,7 @@ func (ks *KCPTunnelSession) Init(listenConn *net.UDPConn, raddr *net.UDPAddr) er
 	if err != nil {
 		return fmt.Errorf("dial udp error: %v", err)
 	}
-	remote, err := netpkg.NewKCPConnFromUDP(lConn, true, raddr.String())
+	remote, err := netpkg.NewKCPConnFromUDP(lConn, true, raddr.String(), ks.windowSize)
 	if err != nil {
 		lConn.Close()
 		return fmt.Errorf("create kcp connection from udp connection error: %v", err)

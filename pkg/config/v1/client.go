@@ -146,6 +146,11 @@ type ClientTransportConfig struct {
 	HeartbeatTimeout int64 `json:"heartbeatTimeout,omitempty"`
 	// TLS specifies TLS settings for the connection to the server.
 	TLS TLSClientConfig `json:"tls,omitempty"`
+	// KCPWindow specifies the KCP send/receive window size (number of packets) when
+	// transport.protocol is "kcp". Larger values raise the throughput ceiling on
+	// high-latency links at the cost of more memory per connection.
+	// Valid range: 1–4096. Default: 1024.
+	KCPWindow int `json:"kcpWindow,omitempty"`
 }
 
 func (c *ClientTransportConfig) Complete() {
@@ -167,6 +172,7 @@ func (c *ClientTransportConfig) Complete() {
 	}
 	c.QUIC.Complete()
 	c.TLS.Complete()
+	c.KCPWindow = util.EmptyOr(c.KCPWindow, 1024)
 }
 
 type TLSClientConfig struct {

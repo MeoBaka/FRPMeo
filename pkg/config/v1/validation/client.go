@@ -176,6 +176,9 @@ func validateTransportConfig(c *v1.ClientTransportConfig) (Warning, error) {
 	if !slices.Contains(SupportedWireProtocols, c.WireProtocol) {
 		errs = AppendError(errs, fmt.Errorf("invalid transport.wireProtocol, optional values are %v", SupportedWireProtocols))
 	}
+	if c.KCPWindow < 0 || c.KCPWindow > 4096 {
+		errs = AppendError(errs, fmt.Errorf("transport.kcpWindow must be between 1 and 4096"))
+	}
 	return warnings, errs
 }
 

@@ -195,6 +195,9 @@ type ServerTransportConfig struct {
 	QUIC QUICOptions `json:"quic,omitempty"`
 	// TLS specifies TLS settings for the connection from the client.
 	TLS TLSServerConfig `json:"tls,omitempty"`
+	// KCPWindow specifies the KCP send/receive window size (number of packets) for
+	// the KCP listener (kcpBindPort). Valid range: 1–4096. Default: 1024.
+	KCPWindow int `json:"kcpWindow,omitempty"`
 }
 
 func (c *ServerTransportConfig) Complete() {
@@ -209,6 +212,7 @@ func (c *ServerTransportConfig) Complete() {
 		c.HeartbeatTimeout = util.EmptyOr(c.HeartbeatTimeout, 90)
 	}
 	c.QUIC.Complete()
+	c.KCPWindow = util.EmptyOr(c.KCPWindow, 1024)
 	if c.TLS.TrustedCaFile != "" {
 		c.TLS.Force = true
 	}

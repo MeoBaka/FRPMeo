@@ -38,7 +38,7 @@ func kcpGoroutineDump(t *testing.T) string {
 }
 
 func TestKCPListenerCloseCancelsPendingHandoff(t *testing.T) {
-	l, err := ListenKcp("127.0.0.1:0")
+	l, err := ListenKcp("127.0.0.1:0", 1024)
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		_ = l.Close()
