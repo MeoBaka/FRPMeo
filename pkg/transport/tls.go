@@ -15,8 +15,12 @@
 package transport
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/hkdf"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
@@ -208,4 +212,99 @@ func NewRandomPrivateKey() ([]byte, error) {
 		Bytes: x509.MarshalPKCS1PrivateKey(key),
 	})
 	return keyPEM, nil
+}
+
+// deriveP256PrivateKey derives a deterministic ECDSA P-256 private key from
+// secretKey using HKDF-SHA-256. The key is stable across restarts so the
+// visitor can pin its public key without an out-of-band cert exchange.
+func deriveP256PrivateKey(secretKey string) (*ecdsa.PrivateKey, error) {
+	// Derive 32 bytes: enough for a P-256 scalar.
+	raw, err := hkdf.Key(sha256.New, []byte(secretKey), []byte("frp-xtcp-quic-tls-v1"), "", 32)
+	if err != nil {
+		return nil, fmt.Errorf("hkdf key derivation: %w", err)
+	}
+
+	// Construct the private key scalar. We reduce mod (n-1) and add 1 to
+	// guarantee d ∈ [1, n-1] without looping.
+	curve := elliptic.P256()
+	n := curve.Params().N
+	d := new(big.Int).SetBytes(raw)
+	d.Mod(d, new(big.Int).Sub(n, big.NewInt(1)))
+	d.Add(d, big.NewInt(1))
+
+	privKey := new(ecdsa.PrivateKey)
+	privKey.Curve = curve
+	privKey.D = d
+	privKey.PublicKey.Curve = curve
+	privKey.PublicKey.X, privKey.PublicKey.Y = curve.ScalarBaseMult(d.Bytes())
+	return privKey, nil
+}
+
+// NewDeterministicServerTLSConfig returns a TLS config for the xtcp QUIC
+// listener (provider) whose certificate is derived deterministically from
+// secretKey. The cert's public key is stable so a visitor using
+// NewDeterministicClientTLSConfig with the same secretKey can pin it.
+func NewDeterministicServerTLSConfig(secretKey string) (*tls.Config, error) {
+	privKey, err := deriveP256PrivateKey(secretKey)
+	if err != nil {
+		return nil, fmt.Errorf("derive server tls key: %w", err)
+	}
+
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		NotBefore:    time.Unix(0, 0),
+		NotAfter:     time.Unix(1<<32-1, 0),
+	}
+	certDER, err := x509.CreateCertificate(rand.Reader, template, template, &privKey.PublicKey, privKey)
+	if err != nil {
+		return nil, fmt.Errorf("create deterministic cert: %w", err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(privKey)
+	if err != nil {
+		return nil, fmt.Errorf("marshal ec key: %w", err)
+	}
+
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	tlsCert, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		return nil, err
+	}
+	return &tls.Config{Certificates: []tls.Certificate{tlsCert}}, nil
+}
+
+// NewDeterministicClientTLSConfig returns a TLS config for the xtcp QUIC
+// visitor that pins the server's public key instead of trusting a CA. The
+// expected public key is derived from secretKey, matching the provider's cert
+// created by NewDeterministicServerTLSConfig. Any certificate presenting a
+// different public key is rejected — including a MITM using its own cert.
+func NewDeterministicClientTLSConfig(secretKey, serverName string) (*tls.Config, error) {
+	privKey, err := deriveP256PrivateKey(secretKey)
+	if err != nil {
+		return nil, fmt.Errorf("derive client tls key: %w", err)
+	}
+	expectedX := privKey.PublicKey.X
+	expectedY := privKey.PublicKey.Y
+
+	return &tls.Config{
+		ServerName:         serverName,
+		InsecureSkipVerify: true, // CA chain not applicable; we pin the public key below.
+		VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+			if len(rawCerts) == 0 {
+				return fmt.Errorf("xtcp quic: no peer certificate presented")
+			}
+			cert, err := x509.ParseCertificate(rawCerts[0])
+			if err != nil {
+				return fmt.Errorf("xtcp quic: parse peer certificate: %w", err)
+			}
+			peerPub, ok := cert.PublicKey.(*ecdsa.PublicKey)
+			if !ok {
+				return fmt.Errorf("xtcp quic: unexpected peer key type %T", cert.PublicKey)
+			}
+			if peerPub.X.Cmp(expectedX) != 0 || peerPub.Y.Cmp(expectedY) != 0 {
+				return fmt.Errorf("xtcp quic: peer public key does not match secretKey (possible MITM)")
+			}
+			return nil
+		},
+	}, nil
 }

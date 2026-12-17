@@ -211,7 +211,7 @@ func (pxy *XTCPXUDPProxy) listenByQUIC(listenConn *net.UDPConn, raddr *net.UDPAd
 	xl := pxy.xl
 	defer listenConn.Close()
 
-	tlsConfig, err := transport.NewServerTLSConfig("", "", "")
+	tlsConfig, err := transport.NewDeterministicServerTLSConfig(pxy.cfg.Secretkey)
 	if err != nil {
 		xl.Warnf("create tls config error: %v", err)
 		return

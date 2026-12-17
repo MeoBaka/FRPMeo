@@ -57,7 +57,7 @@ func (sv *XTCPVisitor) Run() (err error) {
 	if sv.cfg.Protocol == "kcp" {
 		sv.session = NewKCPTunnelSession(sv.clientCfg.Transport.KCPWindow)
 	} else {
-		sv.session = NewQUICTunnelSession(sv.clientCfg)
+		sv.session = NewQUICTunnelSession(sv.clientCfg, sv.cfg.SecretKey)
 	}
 
 	if sv.cfg.BindPort > 0 {
@@ -393,16 +393,18 @@ type QUICTunnelSession struct {
 	mu         sync.RWMutex
 
 	clientCfg *v1.ClientCommonConfig
+	secretKey  string
 }
 
-func NewQUICTunnelSession(clientCfg *v1.ClientCommonConfig) TunnelSession {
+func NewQUICTunnelSession(clientCfg *v1.ClientCommonConfig, secretKey string) TunnelSession {
 	return &QUICTunnelSession{
 		clientCfg: clientCfg,
+		secretKey:  secretKey,
 	}
 }
 
 func (qs *QUICTunnelSession) Init(listenConn *net.UDPConn, raddr *net.UDPAddr) error {
-	tlsConfig, err := transport.NewClientTLSConfig("", "", "", raddr.String())
+	tlsConfig, err := transport.NewDeterministicClientTLSConfig(qs.secretKey, raddr.String())
 	if err != nil {
 		return fmt.Errorf("create tls config error: %v", err)
 	}
